@@ -1802,11 +1802,12 @@ void LLMeshSkinInfo::updateHash()
     hash.update((const void*)mJointNums.data(), sizeof(S32) * mJointNums.size());
 
     //mInvBindMatrix
-    F32* src = mInvBindMatrix[0].getF32ptr();
+    F32* src = mInvBindMatrix.empty() ? nullptr : mInvBindMatrix[0].getF32ptr();
 
     for (size_t i = 0, count = mInvBindMatrix.size() * 16; i < count; ++i)
     {
-        S32 t = ll_round(src[i] * 10000.f);
+        F64 scaled = src[i] * 10000.f + 0.5f;
+        S32 t = (scaled >= S32_MIN && scaled <= S32_MAX) ? (S32)floor(scaled) : S32_MIN;
         hash.update((const void*)&t, sizeof(S32));
     }
     //hash.update((const void*)mInvBindMatrix.data(), sizeof(LLMatrix4a) * mInvBindMatrix.size());
@@ -1845,6 +1846,27 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
         // updated for const-correctness. gcc is picky about this type of thing - Nyx
         const LLSD::Binary& hulls = decomp["HullList"].asBinary();
         const LLSD::Binary& position = decomp["Positions"].asBinary();
+
+        if (position.empty())
+        {
+            return;
+        }
+
+        U64 expected_points = 0;
+        for (U32 i = 0; i < hulls.size(); ++i)
+        {
+            U16 count = (hulls[i] == 0) ? 256 : hulls[i];
+            expected_points += count;
+        }
+
+        const U64 expected_bytes = expected_points * 3 * sizeof(U16);
+        if (expected_bytes > position.size())
+        {
+            LL_WARNS("MESH") << "Decomposition::fromLLSD: Positions buffer too small for HullList ("
+                << position.size() << " bytes available, " << expected_bytes
+                << " bytes required). Discarding malformed hull data." << LL_ENDL;
+            return;
+        }
 
         U16* p = (U16*) &position[0];
 

@@ -114,6 +114,7 @@
 #include "llfloaterworldmap.h"
 #include "llfocusmgr.h"
 #include "llfontfreetype.h"
+#include "llgamecontrol.h"
 #include "llgesturemgr.h"
 #include "llglheaders.h"
 #include "llhudmanager.h"
@@ -762,6 +763,50 @@ public:
                 ypos += y_inc;
                 av_iter++;
             }
+        }
+        static LLCachedControl<bool> debug_show_game_controller_state(gSavedSettings, "DebugShowControllerState", false);
+        if (debug_show_game_controller_state())
+        {
+            static const char* axis_names[LLGameControl::NUM_MOVE_DIRS] = {
+                "LEFT","RIGHT","FORWARD","BACKWARD", "TURN LEFT", "TURN RIGHT",
+                "LOOK UP","LOOK DOWN", "UP", "DOWN", "ROLL LEFT", "ROLL RIGHT"
+            };
+            static const char* button_names[LLGameControl::NUM_BUTTONS] = {
+                "A", "B", "X", "Y", "BACK", "SELECT", "START", "LSTICK", "RSTICK",
+                "LSHOULDER", "RSHOULDER", "UP", "DOWN", "LEFT", "RIGHT",
+                "MISC1", "PADDLE1", "PADDLE2", "PADDLE3", "PADDLE4", "TOUCHPAD",
+                "B21", "B22", "B23", "B24", "B25", "B26", "B27", "B28", "B29", "B30", "B31",
+            };
+            const LLGameControl::State& gc_state = LLGameControl::getState();
+            for (size_t i = 0; i < gc_state.mAxes.size(); i+=2)
+            {
+                addText(xpos, ypos, llformat(
+                    "  %-10s %6d   %-10s %6d",
+                    (i < LLGameControl::NUM_MOVE_DIRS) ? axis_names[i] : "AXIS",
+                    (S32)gc_state.mAxes[i],
+                    ((i+1) < LLGameControl::NUM_MOVE_DIRS) ? axis_names[i+1] : "AXIS",
+                    i < gc_state.mAxes.size() ? (S32)gc_state.mAxes[i+1] : 0
+                ));
+                ypos += y_inc;
+            }
+            addText(xpos, ypos, "Game Controller Final State Axes");
+            ypos += y_inc;
+            static const char* pressed = "░░░░░░░░░░";
+            static const char* released = "          ";
+            for (U8 i = 0; i < LLGameControl::NUM_BUTTONS; i += 4)
+            {
+                addText(xpos, ypos, llformat(
+                    "  %-10s %-10s %-10s %-10s",
+                    gc_state.mButtons & (1 << (i+0)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+1)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+2)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+3)) ? pressed : released
+                ));
+                addText(xpos, ypos, llformat("  %-10s %-10s %-10s %-10s", button_names[i],button_names[i+1],button_names[i+2],button_names[i+3]));
+                ypos += y_inc;
+            }
+            addText(xpos, ypos, "Game Controller Final State Buttons");
+            ypos += y_inc;
         }
         static LLCachedControl<bool> debug_show_render_matrices(gSavedSettings, "DebugShowRenderMatrices", false);
         if (debug_show_render_matrices())
@@ -1513,8 +1558,15 @@ void LLViewerWindow::handleMouseDragged(LLWindow *window,  LLCoordGL pos, MASK m
 
 void LLViewerWindow::handleMouseLeave(LLWindow *window)
 {
-    // Note: we won't get this if we have captured the mouse.
-    llassert( gFocusMgr.getMouseCapture() == NULL );
+    // The window can report the pointer leaving while a view holds the mouse capture: a modal dialog
+    // holds the UI's capture for as long as it is open, and that capture is not the window system's,
+    // so SDL sends the leave event regardless. That is not an error.
+    if (gFocusMgr.getMouseCapture())
+    {
+        LL_DEBUGS("Window") << "Mouse left the window while "
+                            << gFocusMgr.getMouseCapture()->getName()
+                            << " holds the mouse capture" << LL_ENDL;
+    }
     mMouseInWindow = false;
     LLToolTipMgr::instance().blockToolTips();
 }
@@ -1539,30 +1591,12 @@ void LLViewerWindow::handleCloseRequestCanceled()
 
 void LLViewerWindow::handleSuspendRequest()
 {
-    static LLCachedControl<S32> os_hibernation_mode(gSavedSettings, "OSHibernationMode", 0);
-    if (os_hibernation_mode == 0)
-    {
-        LL_INFOS() << "Got a 'suspend' event from OS" << LL_ENDL;
-        // Viewer doesn't handle hibernation.
-        // Just send statistics.
-        LLAppViewer::instance()->sendViewerStatistics(false);
-    }
-    else
-    {
-        LL_INFOS() << "Got a 'suspend' event from OS, disconnecting" << LL_ENDL;
-        // Viewer is set to prevent hibernation if agent isn't away.
-        // If we got here, likely Agent 'went' away then viewer got
-        // a hibernation message.
-        // We have a limited timeframe. Sends stats then disconnect.
-        LLViewerRegion* region = gAgent.getRegion();
-        if (region)
-        {
-            LLAppViewer::instance()->sendViewerStatistics(true);
-            LLAppViewer::instance()->metricsSend(!gDisconnected);
-            // Make sure to show a message.
-            LLAppViewer::instance()->forceDisconnect(LLTrans::getString("YouHaveBeenDisconnected"));
-        }
-    }
+    LLAppViewer::instance()->sendViewerStatistics(false);
+    // Todo: this should send a disconnect request as viewer
+    // can't keep heartbeat up while suspended and will get
+    // disconnected within a minute.
+    // Add a disconnect here once 'prevent OS from sleeping'
+    // feature is ready.
 }
 
 bool LLViewerWindow::handleCloseRequest(LLWindow *window, bool from_user)
@@ -2944,6 +2978,17 @@ void LLViewerWindow::draw()
         // Draw tool specific overlay on world
         LLToolMgr::getInstance()->getCurrentTool()->draw();
 
+        if (gAgentCamera.isUsingFlycam() && LLGameControl::isFlycamCrosshairEnabled())
+        {
+            // Same crosshair image/centering LLToolGun::draw() uses for
+            // mouselook's "ShowCrosshairs" -- flycam has no LLTool of its own
+            // to hang this off of, so it's drawn here instead.
+            LLUIImagePtr crosshair = LLUI::getUIImage("crosshairs.tga");
+            crosshair->draw(
+                ( getWorldViewRectScaled().getWidth() - crosshair->getWidth() ) / 2,
+                ( getWorldViewRectScaled().getHeight() - crosshair->getHeight() ) / 2);
+        }
+
         if( gAgentCamera.cameraMouselook() || LLFloaterCamera::inFreeCameraMode() )
         {
             drawMouselookInstructions();
@@ -3330,6 +3375,22 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
 }
 
 
+bool LLViewerWindow::keyboardFocusAcceptsText()
+{
+    LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
+    if (!keyboard_focus)
+    {
+        return false;
+    }
+    // In-world media (MoaP) takes focus via LLViewerMediaFocus, which isn't an LLUICtrl
+    if (keyboard_focus == LLViewerMediaFocus::getInstance())
+    {
+        return true;
+    }
+    LLUICtrl* ctrl = dynamic_cast<LLUICtrl*>(keyboard_focus);
+    return ctrl && ctrl->acceptsTextInput();
+}
+
 bool LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
 {
     // HACK:  We delay processing of return keys until they arrive as a Unicode char,
@@ -3529,6 +3590,22 @@ void LLViewerWindow::moveCursorToCenter()
         mLastMousePoint.set(x,y);
         mCurrentMouseDelta.set(0,0);
     }
+}
+
+void LLViewerWindow::moveCursorTo(S32 x, S32 y)
+{
+    // Clamp to the whole window (not just the world view) so a gamepad-driven
+    // cursor (see LLAgent::applyExternalActions()'s CONTROL_MODE_CURSOR
+    // handling) can reach the menu bar and toolbars, but not escape the window.
+    x = llclamp(x, 0, getWindowWidthScaled());
+    y = llclamp(y, 0, getWindowHeightScaled());
+
+    LLUI::getInstance()->setMousePositionScreen(x, y);
+
+    // on a forced move, all deltas get zeroed out to prevent jumping
+    mCurrentMousePoint.set(x, y);
+    mLastMousePoint.set(x, y);
+    mCurrentMouseDelta.set(0, 0);
 }
 
 
@@ -4661,7 +4738,7 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
     LLVector3 mouse_world_start = mouse_point_global;
     LLVector3 mouse_world_end   = mouse_point_global + mouse_direction_global * depth;
 
-    if (!LLViewerJoystick::getInstance()->getOverrideCamera())
+    if (!gAgent.isCameraExternallyDriven())
     { //always set raycast intersection to mouse_world_end unless
         //flycam is on (for DoF effect)
         gDebugRaycastIntersection.load3(mouse_world_end.mV);
@@ -5267,8 +5344,24 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     S32 original_width = 0;
     S32 original_height = 0;
     bool reset_deferred = false;
+    F32 original_fov = LLViewerCamera::getInstance()->getView();
 
     LLRenderTarget scratch_space;
+
+    // Lambda to restore deferred if needed when finished or in the case of early return
+    auto restore_deferred = [&]()
+    {
+        if (reset_deferred)
+        {
+            mWorldViewRectRaw = window_rect;
+            LLViewerCamera::getInstance()->setViewNoBroadcast(original_fov);
+            LLViewerCamera::getInstance()->setViewHeightInPixels(mWorldViewRectRaw.getHeight());
+            LLViewerCamera::getInstance()->setAspect(getWorldViewAspectRatio());
+            scratch_space.flush();
+            scratch_space.release();
+            gPipeline.allocateScreenBuffer(original_width, original_height);
+        }
+    };
 
     F32 scale_factor = 1.0f ;
     if (!keep_window_aspect || (image_width > window_width) || (image_height > window_height))
@@ -5279,8 +5372,8 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             U32 color_fmt = type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH ? GL_DEPTH_COMPONENT : GL_RGBA;
             if (scratch_space.allocate(image_width, image_height, color_fmt, true))
             {
-                original_width = gPipeline.mRT->deferredScreen.getWidth();
-                original_height = gPipeline.mRT->deferredScreen.getHeight();
+                original_width = (S32)gPipeline.mRT->width;
+                original_height = (S32)gPipeline.mRT->height;
 
                 if (gPipeline.allocateScreenBuffer(image_width, image_height))
                 {
@@ -5289,6 +5382,14 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                     snapshot_width = image_width;
                     snapshot_height = image_height;
                     reset_deferred = true;
+
+                    F32 window_aspect = (F32)window_rect.getWidth() / (F32)window_rect.getHeight();
+                    F32 image_aspect  = (F32)image_width / (F32)image_height;
+                    if (image_aspect > window_aspect)
+                    {
+                        F32 crop = window_aspect / image_aspect;
+                        LLViewerCamera::getInstance()->setViewNoBroadcast(2.f * atanf(tanf(original_fov * 0.5f) * crop));
+                    }
                     mWorldViewRectRaw.set(0, image_height, image_width, 0);
                     LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
                     LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
@@ -5339,12 +5440,14 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     }
     else
     {
+        restore_deferred();
         setBalanceVisible(true);
         return false;
     }
 
     if (raw->isBufferInvalid())
     {
+        restore_deferred();
         setBalanceVisible(true);
         return false;
     }
@@ -5506,16 +5609,7 @@ bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         gPipeline.resetDrawOrders();
     }
 
-    if (reset_deferred)
-    {
-        mWorldViewRectRaw = window_rect;
-        LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
-        LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
-        scratch_space.flush();
-        scratch_space.release();
-        gPipeline.allocateScreenBuffer(original_width, original_height);
-
-    }
+    restore_deferred();
 
     if (high_res)
     {
@@ -5548,8 +5642,8 @@ bool LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
 
     LLRect window_rect = getWorldViewRectRaw();
 
-    S32 original_width = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getWidth() : gViewerWindow->getWorldViewWidthRaw();
-    S32 original_height = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getHeight() : gViewerWindow->getWorldViewHeightRaw();
+    S32 original_width = LLPipeline::sRenderDeferred ? (S32)gPipeline.mRT->width : gViewerWindow->getWorldViewWidthRaw();
+    S32 original_height = LLPipeline::sRenderDeferred ? (S32)gPipeline.mRT->height : gViewerWindow->getWorldViewHeightRaw();
 
     LLRenderTarget scratch_space;
     U32 color_fmt = GL_RGBA;

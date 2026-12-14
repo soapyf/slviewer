@@ -29,7 +29,9 @@
 #ifndef LL_LLSDSERIALIZE_H
 #define LL_LLSDSERIALIZE_H
 
+#include <charconv>
 #include <iosfwd>
+#include <locale>
 #include "llpointer.h"
 #include "llrefcount.h"
 #include "llsd.h"
@@ -90,6 +92,23 @@ public:
      */
     void reset()    { doReset();    };
 
+    /**
+     * @brief RAII guard that forces the classic("C") locale for the duration of its scope
+     */
+    class LL_COMMON_API LLSDClassicLocaleGuard
+    {
+    public:
+        LLSDClassicLocaleGuard();
+        explicit LLSDClassicLocaleGuard(std::ios_base& stream);
+        ~LLSDClassicLocaleGuard();
+
+        LLSDClassicLocaleGuard(const LLSDClassicLocaleGuard&) = delete;
+        LLSDClassicLocaleGuard& operator=(const LLSDClassicLocaleGuard&) = delete;
+
+    private:
+        std::ios_base* mStream = nullptr;
+        std::locale    mPrevStreamLocale;
+    };
 
 protected:
     /**
@@ -862,8 +881,8 @@ public:
         ZR_VERSION_ERROR
     } EZipRresult;
     // return OK or reason for failure
-    static EZipRresult unzip_llsd(LLSD& data, std::istream& is, S32 size);
-    static EZipRresult unzip_llsd(LLSD& data, const U8* in, S32 size);
+    static EZipRresult unzip_llsd(LLSD& data_out, std::istream& is, S32 size_in, size_t max_expected_size = 0);
+    static EZipRresult unzip_llsd(LLSD& data_out, const U8* in, S32 size_in, size_t max_expected_size = 0);
 };
 
 //dirty little zip functions -- yell at davep

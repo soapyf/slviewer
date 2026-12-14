@@ -268,7 +268,7 @@ S32 LLAvatarTracker::addBuddyList(const LLAvatarTracker::buddy_map_t& buds)
             LL_WARNS() << "!! Add buddy for existing buddy: " << agent_id
                     << " [" << (e_r->isOnline() ? "Online" : "Offline") << "->" << (n_r->isOnline() ? "Online" : "Offline")
                     << ", " <<  e_r->getRightsGrantedTo() << "->" << n_r->getRightsGrantedTo()
-                    << ", " <<  e_r->getRightsGrantedTo() << "->" << n_r->getRightsGrantedTo()
+                    << ", " <<  e_r->getRightsGrantedFrom() << "->" << n_r->getRightsGrantedFrom()
                     << "]" << LL_ENDL;
         }
     }
@@ -728,7 +728,7 @@ void LLAvatarTracker::processNotify(LLMessageSystem* msg, bool online)
                 LL_WARNS() << "Received online notification for unknown buddy: "
                     << agent_id << " is " << (online ? "ONLINE" : "OFFLINE") << LL_ENDL;
                 LL_WARNS() << "Adding buddy to buddy queue." << LL_ENDL;
-                mBuddyStatusQueue.push(std::make_pair(agent_id, true));
+                mBuddyStatusQueue.push(std::make_pair(agent_id, online));
             }
 
             if(tracking_id == agent_id)

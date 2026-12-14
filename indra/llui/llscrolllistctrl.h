@@ -178,6 +178,7 @@ public:
     virtual LLScrollListColumn* getColumn(S32 index);
     virtual LLScrollListColumn* getColumn(const std::string& name);
     virtual S32 getNumColumns() const { return static_cast<S32>(mColumnsIndexed.size()); }
+    virtual S32 getPageLines() const { return mPageLines; }
 
     // Adds a single element, from an array of:
     // "columns" => [ "column" => column name, "value" => value, "type" => type, "font" => font, "font-style" => style ], "id" => uuid
@@ -291,6 +292,7 @@ public:
     // iterate over all items
     LLScrollListItem*   getFirstData() const;
     LLScrollListItem*   getLastData() const;
+    LLScrollListItem*   getNthData(size_t index) const;
     std::vector<LLScrollListItem*>  getAllData() const;
 
     LLScrollListItem*   getItem(const LLSD& sd) const;
@@ -311,8 +313,8 @@ public:
     void setDrawStripes(bool b)                 { mDrawStripes = b; }
     void setColumnPadding(const S32 c)          { mColumnPadding = c; }
     S32  getColumnPadding() const               { return mColumnPadding; }
-    void setRowPadding(const S32 c)             { mColumnPadding = c; }
-    S32  getRowPadding() const                  { return mColumnPadding; }
+    void setRowPadding(const S32 c)             { mRowPadding = c; }
+    S32  getRowPadding() const                  { return mRowPadding; }
     void setCommitOnKeyboardMovement(bool b)    { mCommitOnKeyboardMovement = b; }
     void setCommitOnSelectionChange(bool b)     { mCommitOnSelectionChange = b; }
     void setAllowKeyboardMovement(bool b)       { mAllowKeyboardMovement = b; }

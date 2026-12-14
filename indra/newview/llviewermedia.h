@@ -164,6 +164,7 @@ public:
     LLSD getHeaders();
     LLCore::HttpHeaders::ptr_t getHttpHeaders();
     bool getOpenIDCookie(LLMediaCtrl* media_instance) const;
+    bool hasOpenIDCookie() const { return !mOpenIDCookie.empty(); }
 
 private:
     void onAuthSubmit(const LLSD& notification, const LLSD& response);
@@ -396,6 +397,9 @@ public:
     void setPriority(LLPluginClassMedia::EPriority priority);
     LLPluginClassMedia::EPriority getPriority() { return mPriority; };
 
+    void setBackgroundLoading(bool loading) { mBackgroundLoading = loading; }
+    bool getBackgroundLoading() const { return mBackgroundLoading; }
+
     void setLowPrioritySizeLimit(int size);
 
     void setTextureID(LLUUID id = LLUUID::null);
@@ -471,6 +475,7 @@ private:
     bool mSuspendUpdates;
     bool mTextureUpdatePending = false;
     bool mVisible;
+    bool mBackgroundLoading = false;
     ECursorType mLastSetCursor;
     EMediaNavState mMediaNavState;
     F64 mInterest;
@@ -511,6 +516,7 @@ private:
     void mimeDiscoveryCoro(std::string url);
     LLCoreHttpUtil::HttpCoroutineAdapter::wptr_t mMimeProbe;
     bool mCanceling;
+    U32 mPluginInitGeneration = 0;
 
 private:
     LLViewerMediaTexture *updateMediaImage();

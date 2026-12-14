@@ -29,6 +29,7 @@
 #include "llimview.h"
 
 #include "llavatarnamecache.h"  // IDEVO
+#include "llchatservicehistory.h"
 #include "llavataractions.h"
 #include "llfloaterconversationlog.h"
 #include "llfloaterreg.h"
@@ -37,6 +38,7 @@
 #include "llrect.h"
 #include "llerror.h"
 #include "llbutton.h"
+#include "llsdutil.h"
 #include "llsdutil_math.h"
 #include "llstring.h"
 #include "lltextutil.h"
@@ -127,6 +129,13 @@ bool LLSessionTimeoutTimer::tick()
     return true;
 }
 
+bool LLSessionStartRetryTimer::tick()
+{
+    // Done once the session is gone, initialized, or the request is sent.
+    LLIMModel::LLIMSession* session = LLIMModel::getInstance()->findIMSession(mSessionId);
+    return !session || session->mSessionInitialized || session->startSession();
+}
+
 
 void notify_of_message(const LLSD& msg, bool is_dnd_msg);
 
@@ -193,7 +202,7 @@ void notify_of_message(const LLSD& msg, bool is_dnd_msg)
     enum {CLOSED, NOT_ON_TOP, ON_TOP, ON_TOP_AND_ITEM_IS_SELECTED} conversations_floater_status;
 
 
-    LLFloaterIMContainer* im_box = LLFloaterReg::getTypedInstance<LLFloaterIMContainer>("im_container");
+    LLFloaterIMContainer* im_box = LLFloaterIMContainer::getInstance();
     LLFloaterIMSessionTab* session_floater = LLFloaterIMSessionTab::getConversation(session_id);
     bool store_dnd_message = false; // flag storage of a dnd message
     bool is_session_focused = session_floater->isTornOff() && session_floater->hasFocus();
@@ -596,39 +605,37 @@ void chatterBoxInvitationCoro(std::string url, LLUUID sessionId, LLIMMgr::EInvit
 }
 
 void translateSuccess(const LLUUID& session_id, const std::string& from, const LLUUID& from_id, const std::string& utf8_text,
-                        U64 time_n_flags, std::string originalMsg, std::string expectLang, std::string translation, const std::string detected_language)
+                        U64 time_n_flags, LLSD history_context, std::string expectLang, std::string translation, const std::string detected_language)
 {
     std::string message_txt(utf8_text);
     // filter out non-interesting responses
     if (!translation.empty()
         && ((detected_language.empty()) || (expectLang != detected_language))
-        && (LLStringUtil::compareInsensitive(translation, originalMsg) != 0))
+        && (LLStringUtil::compareInsensitive(translation, utf8_text) != 0))
     {   // Note - if this format changes, also fix code in addMessagesFromServerHistory()
         message_txt += XL8_START_TAG + LLTranslate::removeNoTranslateTags(translation) + XL8_END_TAG;
     }
 
-    // Extract info packed in time_n_flags
     bool log2file =      (bool)(time_n_flags & (1LL << 32));
     bool is_region_msg = (bool)(time_n_flags & (1LL << 33));
     U32 time_stamp = (U32)(time_n_flags & 0x00000000ffffffff);
 
-    LLIMModel::getInstance()->processAddingMessage(session_id, from, from_id, message_txt, log2file, is_region_msg, time_stamp);
+    LLIMModel::getInstance()->processAddingMessage(session_id, from, from_id, message_txt, log2file, is_region_msg, time_stamp, history_context);
 }
 
 void translateFailure(const LLUUID& session_id, const std::string& from, const LLUUID& from_id, const std::string& utf8_text,
-                        U64 time_n_flags, int status, const std::string err_msg)
+                        U64 time_n_flags, LLSD history_context, int status, const std::string err_msg)
 {
     std::string message_txt(utf8_text);
     std::string msg = LLTrans::getString("TranslationFailed", LLSD().with("[REASON]", err_msg));
     LLStringUtil::replaceString(msg, "\n", " "); // we want one-line error messages
     message_txt += XL8_START_TAG + msg + XL8_END_TAG;
 
-    // Extract info packed in time_n_flags
     bool log2file = (bool)(time_n_flags & (1LL << 32));
     bool is_region_msg = (bool)(time_n_flags & (1LL << 33));
     U32 time_stamp = (U32)(time_n_flags & 0x00000000ffffffff);
 
-    LLIMModel::getInstance()->processAddingMessage(session_id, from, from_id, message_txt, log2file, is_region_msg, time_stamp);
+    LLIMModel::getInstance()->processAddingMessage(session_id, from, from_id, message_txt, log2file, is_region_msg, time_stamp, history_context);
 }
 
 void chatterBoxHistoryCoro(std::string url, LLUUID sessionId, std::string from, std::string message, U32 timestamp)
@@ -691,7 +698,7 @@ void chatterBoxHistoryCoro(std::string url, LLUUID sessionId, std::string from, 
                 session->addMessagesFromServerHistory(history, from, message, timestamp);
 
                 // Display the newly added messages
-                LLFloaterIMSession* floater = LLFloaterReg::findTypedInstance<LLFloaterIMSession>("impanel", sessionId);
+                LLFloaterIMSession* floater = LLFloaterIMSession::findInstance(sessionId);
                 if (floater && floater->isInVisibleChain())
                 {
                     floater->updateMessages();
@@ -741,11 +748,8 @@ LLIMModel::LLIMSession::LLIMSession(const LLUUID& session_id,
     mOtherParticipantID(other_participant_id),
     mInitialTargetIDs(ids),
     mVoiceChannel(NULL),
-    mP2PAsAdhocCall(false),
     mSpeakers(NULL),
     mSessionInitialized(false),
-    mCallBackEnabled(true),
-    mTextIMPossible(true),
     mStartCallOnInitialize(false),
     mStartedAsIMCall(!voice_channel_info.isUndefined()),
     mIsDNDsend(false),
@@ -754,11 +758,7 @@ LLIMModel::LLIMSession::LLIMSession(const LLUUID& session_id,
     // set P2P type by default
     mSessionType        = P2P_SESSION;
 
-    if (IM_NOTHING_SPECIAL == mType || IM_SESSION_P2P_INVITE == mType)
-    {
-        mP2PAsAdhocCall = (LLVoiceClient::getInstance()->getOutgoingCallInterface(voice_channel_info) == NULL);
-    }
-    else
+    if (IM_NOTHING_SPECIAL != mType && IM_SESSION_P2P_INVITE != mType)
     {
         // determine whether it is group or conference session
         mSessionType = gAgent.isInGroup(mSessionID) ? GROUP_SESSION : ADHOC_SESSION;
@@ -774,26 +774,14 @@ LLIMModel::LLIMSession::LLIMSession(const LLUUID& session_id,
 
     //we need to wait for session initialization for outgoing ad-hoc and group chat session
     //correct session id for initiated ad-hoc chat will be received from the server
-    if (!LLIMModel::getInstance()->sendStartSession(mSessionID, mOtherParticipantID, mInitialTargetIDs, mType, mP2PAsAdhocCall))
+    if (!startSession())
     {
-        //we don't need to wait for any responses
-        //so we're already initialized
-        mSessionInitialized = true;
-    }
-    else
-    {
-        //tick returns true - timer will be deleted after the tick
-        new LLSessionTimeoutTimer(mSessionID, SESSION_INITIALIZATION_TIMEOUT);
-    }
-
-    if (IM_NOTHING_SPECIAL == mType)
-    {
-        mCallBackEnabled = LLVoiceClient::getInstance()->isSessionCallBackPossible(mSessionID);
-        mTextIMPossible = LLVoiceClient::getInstance()->isSessionTextIMPossible(mSessionID);
+        // Until it can be started, the session isn't initialized: messages
+        // typed into it are queued, and calls can't be made.
+        new LLSessionStartRetryTimer(mSessionID);
     }
 
     buildHistoryFileName();
-    loadHistory();
 
     // Localizing name of ad-hoc session. STORM-153
     // Changing name should happen here- after the history file was created, so that
@@ -804,6 +792,24 @@ LLIMModel::LLIMSession::LLIMSession(const LLUUID& session_id,
     }
 }
 
+bool LLIMModel::LLIMSession::startSession()
+{
+    switch (LLIMModel::sendStartSession(mSessionID, mOtherParticipantID, mInitialTargetIDs, mType))
+    {
+    case LLIMModel::START_NOT_NEEDED:
+        // we don't need to wait for any responses, so we're already initialized
+        mSessionInitialized = true;
+        return true;
+    case LLIMModel::START_SENT:
+        // tick returns true - timer will be deleted after the tick
+        new LLSessionTimeoutTimer(mSessionID, SESSION_INITIALIZATION_TIMEOUT);
+        return true;
+    case LLIMModel::START_DEFERRED:
+    default:
+        return false;
+    }
+}
+
 void LLIMModel::LLIMSession::initVoiceChannel(const LLSD& voiceChannelInfo)
 {
     if (mVoiceChannel)
@@ -811,6 +817,14 @@ void LLIMModel::LLIMSession::initVoiceChannel(const LLSD& voiceChannelInfo)
         if (!voiceChannelInfo.isMap())
         {
             LL_WARNS() << "initVoiceChannel called without voiceChannelInfo" << LL_ENDL;
+            if (mVoiceChannel->callStarted())
+            {
+                // No info isn't different info: keep the call in progress.
+                // (Auto-accepting an invite for a call already started gets
+                // here; rebuilding the channel would start a new call, whose
+                // request re-invites the other party, who then does the same.)
+                return;
+            }
         }
         if (mVoiceChannel->isThisVoiceChannel(voiceChannelInfo))
         {
@@ -823,23 +837,10 @@ void LLIMModel::LLIMSession::initVoiceChannel(const LLSD& voiceChannelInfo)
         delete mVoiceChannel;
         mVoiceChannel = NULL;
     }
-    mP2PAsAdhocCall = false;
     if (IM_NOTHING_SPECIAL == mType || IM_SESSION_P2P_INVITE == mType)
     {
-        LLVoiceP2POutgoingCallInterface *outgoingInterface = LLVoiceClient::getInstance()->getOutgoingCallInterface(voiceChannelInfo);
-
-        if (outgoingInterface)
-        {
-            // only use LLVoiceChannelP2P if the provider can handle the special P2P interface,
-            // which uses the voice server to relay calls and invites.  Otherwise,
-            // we use the group voice provider.
-            mVoiceChannel = new LLVoiceChannelP2P(mSessionID, mName, mOtherParticipantID, outgoingInterface);
-        }
-        else
-        {
-            mP2PAsAdhocCall = true;
-            mVoiceChannel  = new LLVoiceChannelGroup(mSessionID, mName, true);
-        }
+        // P2P calls are ad-hoc calls with the other resident.
+        mVoiceChannel = new LLVoiceChannelGroup(mSessionID, mName, true);
     }
     else
     {
@@ -994,6 +995,7 @@ LLIMModel::LLIMSession::~LLIMSession()
     mSpeakers = NULL;
 
     mVoiceChannelStateChangeConnection.disconnect();
+    mChatServiceHistory.stop();
 
     // HAVE to do this here -- if it happens in the LLVoiceChannel destructor it will call the wrong version (since the object's partially deconstructed at that point).
     mVoiceChannel->deactivate();
@@ -1355,22 +1357,83 @@ void LLIMModel::LLIMSession::chatFromLogFile(LLLogChat::ELogLineType type, const
 
 void LLIMModel::LLIMSession::loadHistory()
 {
-    mMsgs.clear();
     mLastHistoryCacheMsgs.clear();
     mLastHistoryCacheDateTime.clear();
 
-    if ( gSavedPerAccountSettings.getBOOL("LogShowHistory") )
+    if (!gSavedPerAccountSettings.getBOOL("LogShowHistory"))
     {
-        // read and parse chat history from local file
-        chat_message_list_t chat_history;
-        LLLogChat::loadChatHistory(mHistoryFileName, chat_history, LLSD(), isGroupChat());
-        addMessagesFromHistoryCache(chat_history);
+        mChatServiceHistory.stop();
+        replaceHistoricalMessages({});
+        return;
+    }
+
+    // Direct sessions subscribe to stitched history; the owner fences reloads and
+    // lifetime changes before replacing this overlay. Live rows stay in the model.
+    if (isP2P())
+    {
+        mChatServiceHistory.load(
+            mOtherParticipantID, mHistoryFileName, 200,
+            [this](const chat_message_list_t& history)
+            {
+                // The settings callback may still be queued when a read completes.
+                if (gSavedPerAccountSettings.getBOOL("LogShowHistory"))
+                {
+                    replaceHistoricalMessages(history);
+                }
+            },
+            mSessionID);
+        return;
+    }
+
+    // Group and ad-hoc history retain the synchronous legacy loader.
+    chat_message_list_t history;
+    LLLogChat::loadChatHistory(mHistoryFileName, history, LLSD(), isGroupChat());
+    replaceHistoricalMessages(history);
+}
+
+void LLIMModel::LLIMSession::replaceHistoricalMessages(const chat_message_list_t& history)
+{
+    if (LLChatServiceHistory::replaceHistory(mMsgs, history, isP2P()))
+    {
+        if (LLFloaterIMSession* floater = LLFloaterIMSession::findInstance(mSessionID))
+        {
+            floater->reloadMessages(false);
+        }
+    }
+}
+
+void LLIMModel::LLIMSession::clearForHistoryDeletion()
+{
+    // Delete is the only operation that removes live and historical model rows together.
+    mChatServiceHistory.clear();
+    mLastHistoryCacheDateTime.clear();
+    mLastHistoryCacheMsgs.clear();
+    mMsgs.clear();
+    mNumUnread = 0;
+    mParticipantUnreadMessageCount = 0;
+    mHasOfflineMessage = false;
+
+    if (LLFloaterIMSession* floater = LLFloaterIMSession::findInstance(mSessionID))
+    {
+        floater->reloadMessages(false);
     }
 }
 
 LLIMModel::LLIMSession* LLIMModel::findIMSession(const LLUUID& session_id) const
 {
     return get_if_there(mId2SessionMap, session_id, (LLIMModel::LLIMSession*) NULL);
+}
+
+void LLIMModel::reloadDirectHistories()
+{
+    // Model-owned P2P sessions reload even when no floater currently exists.
+    for (auto& pair : mId2SessionMap)
+    {
+        if (pair.second->isP2P())
+        {
+            pair.second->loadHistory();
+        }
+    }
 }
 
 //*TODO consider switching to using std::set instead of std::list for holding LLUUIDs across the whole code
@@ -1587,6 +1650,14 @@ bool LLIMModel::newSession(const LLUUID& session_id, const std::string& name, co
     LLIMSession *session       = new LLIMSession(session_id, name, type, other_participant_id, voiceChannelInfo, ids, has_offline_msg);
     mId2SessionMap[session_id] = session;
 
+    // Insert first so snapshot callbacks and asynchronous completions can resolve the
+    // newly-created session through the model.
+    session->loadHistory();
+    if (session->isP2P())
+    {
+        LLChatServiceHistory::prioritizeResident(other_participant_id);
+    }
+
     // When notifying observer, name of session is used instead of "name", because they may not be the
     // same if it is an adhoc session (in this case name is localized in LLIMSession constructor).
     std::string session_name = LLIMModel::getInstance()->getName(session_id);
@@ -1677,8 +1748,18 @@ bool LLIMModel::addToHistory(const LLUUID& session_id,
         return false;
     }
 
-    // This is where a normal arriving message is added to the session.   Note that the time string created here is without the full date
-    session->addMessage(from, from_id, utf8_text, LLLogChat::timestamp2LogString(timestamp, false), false, is_region_msg, timestamp);
+    // Fill missing direct timestamps for display and plaintext reconciliation.
+    U32 model_timestamp = timestamp;
+    if (!model_timestamp && session->isP2PSessionType())
+    {
+        model_timestamp = static_cast<U32>(time_corrected());
+    }
+
+    // This is where a normal arriving message is added to the session. The time
+    // string created here omits the full date.
+    session->addMessage(from, from_id, utf8_text,
+                        LLLogChat::timestamp2LogString(model_timestamp, false),
+                        false, is_region_msg, model_timestamp);
 
     return true;
 }
@@ -1718,27 +1799,34 @@ void LLIMModel::proccessOnlineOfflineNotification(
 }
 
 void LLIMModel::addMessage(const LLUUID& session_id, const std::string& from, const LLUUID& from_id,
-                           const std::string& utf8_text, bool log2file /* = true */, bool is_region_msg, /* = false */ U32 time_stamp /* = 0 */)
+                           const std::string& utf8_text, bool log2file /* = true */, bool is_region_msg, /* = false */ U32 time_stamp /* = 0 */,
+                           LLSD history_context)
 {
+    // Capture direct-message timing before an asynchronous translation can delay it.
+    LLIMSession* session = findIMSession(session_id);
+    if (session && session->isP2P())
+    {
+        history_context = LLChatServiceHistory::prepareLiveMessage(utf8_text, time_stamp, history_context);
+    }
     if (gSavedSettings.getBOOL("TranslateChat") && (from != SYSTEM_FROM))
     {
         const std::string from_lang = ""; // leave empty to trigger autodetect
         const std::string to_lang = LLTranslate::getTranslateLanguage();
         U64 time_n_flags = ((U64) time_stamp) | (log2file ? (1LL << 32) : 0) | (is_region_msg ? (1LL << 33) : 0);   // boost::bind has limited parameters
         LLTranslate::translateMessage(from_lang, to_lang, utf8_text,
-            boost::bind(&translateSuccess, session_id, from, from_id, utf8_text, time_n_flags, utf8_text, from_lang, _1, _2),
-            boost::bind(&translateFailure, session_id, from, from_id, utf8_text, time_n_flags, _1, _2));
+            boost::bind(&translateSuccess, session_id, from, from_id, utf8_text, time_n_flags, history_context, from_lang, _1, _2),
+            boost::bind(&translateFailure, session_id, from, from_id, utf8_text, time_n_flags, history_context, _1, _2));
     }
     else
     {
-        processAddingMessage(session_id, from, from_id, utf8_text, log2file, is_region_msg, time_stamp);
+        processAddingMessage(session_id, from, from_id, utf8_text, log2file, is_region_msg, time_stamp, history_context);
     }
 }
 
 void LLIMModel::processAddingMessage(const LLUUID& session_id, const std::string& from, const LLUUID& from_id,
-    const std::string& utf8_text, bool log2file, bool is_region_msg, U32 time_stamp)
+    const std::string& utf8_text, bool log2file, bool is_region_msg, U32 time_stamp, LLSD history_context)
 {
-    LLIMSession* session = addMessageSilently(session_id, from, from_id, utf8_text, log2file, is_region_msg, time_stamp);
+    LLIMSession* session = addMessageSilently(session_id, from, from_id, utf8_text, log2file, is_region_msg, time_stamp, history_context);
     if (!session)
         return;
 
@@ -1765,7 +1853,7 @@ void LLIMModel::processAddingMessage(const LLUUID& session_id, const std::string
 
 LLIMModel::LLIMSession* LLIMModel::addMessageSilently(const LLUUID& session_id, const std::string& from, const LLUUID& from_id,
                                                       const std::string& utf8_text, bool log2file /* = true */, bool is_region_msg, /* false */
-                                                      U32 timestamp /* = 0 */)
+                                                      U32 timestamp /* = 0 */, LLSD history_context)
 {
     LLIMSession* session = findIMSession(session_id);
 
@@ -1781,7 +1869,19 @@ LLIMModel::LLIMSession* LLIMModel::addMessageSilently(const LLUUID& session_id, 
         from_name = SYSTEM_FROM;
     }
 
+    // Direct silent callers also capture provenance; live delivery always appends.
+    if (session->isP2P())
+    {
+        history_context = LLChatServiceHistory::prepareLiveMessage(utf8_text, timestamp, history_context);
+    }
+
+    // Append without recomposing stale history. History loads and snapshot
+    // updates reconcile copies when their source data is published.
     addToHistory(session_id, from_name, from_id, utf8_text, is_region_msg, timestamp);
+    if (session->isP2P())
+    {
+        LLChatServiceHistory::recordLiveMessage(session->mMsgs.front(), history_context);
+    }
     if (log2file)
     {
         logToFile(getHistoryFileName(session_id), from_name, from_id, utf8_text);
@@ -1943,6 +2043,10 @@ void LLIMModel::sendMessage(const std::string& utf8_text,
 
     U8 offline = (!info || info->isOnline()) ? IM_ONLINE : IM_OFFLINE;
 
+    // Resolve the session before dispatch so its history boundary predates this send.
+    LLIMModel::LLIMSession* session = LLIMModel::getInstance()->findIMSession(im_session_id);
+    LLSD history_context;
+
     if(!sent)
     {
         // Send message normally.
@@ -1955,6 +2059,14 @@ void LLIMModel::sendMessage(const std::string& utf8_text,
         {
             new_dialog = IM_SESSION_SEND;
         }
+
+        // Capture once before transport; translation may finish after service publication.
+        if (dialog == IM_NOTHING_SPECIAL && other_participant_id.notNull() &&
+            session && session->isP2P())
+        {
+            history_context = session->mChatServiceHistory.outgoingContext(other_participant_id);
+        }
+
         pack_instant_message(
             gMessageSystem,
             gAgent.getID(),
@@ -1970,7 +2082,6 @@ void LLIMModel::sendMessage(const std::string& utf8_text,
     }
 
     bool is_group_chat = false;
-    LLIMModel::LLIMSession* session = LLIMModel::getInstance()->findIMSession(im_session_id);
     if(session)
     {
         is_group_chat = session->isGroupSessionType();
@@ -2002,10 +2113,18 @@ void LLIMModel::sendMessage(const std::string& utf8_text,
     if((dialog == IM_NOTHING_SPECIAL) &&
        (other_participant_id.notNull()))
     {
-        // Do we have to replace the /me's here?
+        // The packet has been sent; incoming and outgoing IMs share one quiet
+        // service refresh while first contact starts bounded discovery immediately.
+        if (session && session->isP2PSessionType())
+        {
+            LLChatServiceHistory::noteDirectMessageActivity(other_participant_id);
+        }
+
+        // Keep the pre-send boundary on the local echo through asynchronous translation.
         std::string from;
         LLAgentUI::buildFullname(from);
-        LLIMModel::getInstance()->addMessage(im_session_id, from, gAgentID, utf8_text);
+        LLIMModel::getInstance()->addMessage(im_session_id, from, gAgentID, utf8_text,
+                                           true, false, 0, history_context);
 
         //local echo for the legacy communicate panel
         std::string history_echo;
@@ -2139,14 +2258,13 @@ void start_deprecated_conference_chat(
     delete[] bucket;
 }
 
-// Returns true if any messages were sent, false otherwise.
-// Is sort of equivalent to "does the server need to do anything?"
-bool LLIMModel::sendStartSession(
+// Says whether the session waits for the server (START_SENT), needs nothing
+// from it (START_NOT_NEEDED), or can't be started yet (START_DEFERRED).
+LLIMModel::EStartSession LLIMModel::sendStartSession(
     const LLUUID& temp_session_id,
     const LLUUID& other_participant_id,
     const uuid_vec_t& ids,
-    EInstantMessage dialog,
-    bool p2p_as_adhoc_call)
+    EInstantMessage dialog)
 {
     if ( dialog == IM_SESSION_GROUP_START )
     {
@@ -2160,7 +2278,7 @@ bool LLIMModel::sendStartSession(
                 EMPTY_BINARY_BUCKET_SIZE);
         gAgent.sendReliableMessage();
 
-        return true;
+        return START_SENT;
     }
     else if (dialog == IM_SESSION_CONFERENCE_START )
     {
@@ -2191,20 +2309,31 @@ bool LLIMModel::sendStartSession(
         }
 
         //we also need to wait for reply from the server in case of ad-hoc chat (we'll get new session id)
-        return true;
+        return START_SENT;
     }
-    else if (p2p_as_adhoc_call && ((dialog == IM_SESSION_P2P_INVITE) || (dialog == IM_NOTHING_SPECIAL)))
+    else if ((dialog == IM_SESSION_P2P_INVITE) || (dialog == IM_NOTHING_SPECIAL))
     {
+        // The server must be told before a call can be made in the session,
+        // so if it can't be told yet, wait until it can.
         LLViewerRegion *region = gAgent.getRegion();
-        if (region)
+        std::string url = region ? region->getCapability("ChatSessionRequest") : std::string();
+        if (url.empty())
         {
-            std::string url = region->getCapability("ChatSessionRequest");
-            LLCoros::instance().launch("startP2PVoiceCoro", boost::bind(&startP2PVoiceCoro, url, temp_session_id, gAgent.getID(), other_participant_id));
+            return START_DEFERRED;
         }
-        return true;
+        sStartP2PVoice(url, temp_session_id, other_participant_id);
+        return START_SENT;
     }
-    return false;
+    return START_NOT_NEEDED;
 }
+
+// static
+LLIMModel::start_p2p_voice_fn_t LLIMModel::sStartP2PVoice =
+    [](const std::string& url, const LLUUID& session_id, const LLUUID& other_participant_id)
+    {
+        LLCoros::instance().launch("startP2PVoiceCoro",
+                                   boost::bind(&startP2PVoiceCoro, url, session_id, gAgent.getID(), other_participant_id));
+    };
 
 
 // the other_participant_id is either an agent_id, a group_id, or an inventory
@@ -2793,6 +2922,10 @@ bool is_voice_call_type(const std::string &value)
     return std::find(voice_call_types.begin(), voice_call_types.end(), value) != voice_call_types.end();
 }
 
+// static
+LLIncomingCallDialog::post_decline_fn_t LLIncomingCallDialog::sPostDecline =
+    &LLCoreHttpUtil::HttpCoroutineAdapter::messageHttpPost;
+
 LLIncomingCallDialog::LLIncomingCallDialog(const LLSD& payload) :
     LLCallDialog(payload),
     mAvatarNameCacheConnection()
@@ -2801,21 +2934,23 @@ LLIncomingCallDialog::LLIncomingCallDialog(const LLSD& payload) :
 
 void LLIncomingCallDialog::onLifetimeExpired()
 {
-    LLVoiceP2PIncomingCallInterfacePtr call = LLVoiceClient::getInstance()->getIncomingCallInterface(mPayload["voice_channel_info"]);
-    if (call)
+    mLifetimeTimer.stop();
+    declineUnanswered(mPayload);
+    closeFloater();
+}
+
+// static
+void LLIncomingCallDialog::declineUnanswered(const LLSD& payload)
+{
+    // The invitation is forgotten even when it can't be declined (once
+    // disconnected, processCallResponse() does nothing).
+    LLUUID session_id = payload["session_id"].asUUID();
+    if (gIMMgr)
     {
-        // restart notification's timer if call is still valid
-        mLifetimeTimer.start();
-    }
-    else
-    {
-        // close invitation if call is already not valid
-        mLifetimeTimer.stop();
-        LLUUID session_id = mPayload["session_id"].asUUID();
         gIMMgr->clearPendingAgentListUpdates(session_id);
         gIMMgr->clearPendingInvitation(session_id);
-        LLIncomingCallDialog::onReject(this);
     }
+    processCallResponse(1, payload);
 }
 
 bool LLIncomingCallDialog::postBuild()
@@ -3079,42 +3214,25 @@ void LLIncomingCallDialog::processCallResponse(S32 response, const LLSD &payload
     }
     case 1: // decline
     {
-        if (type == IM_SESSION_P2P_INVITE)
+        bool p2p = (type == IM_SESSION_P2P_INVITE);
+        LLViewerRegion *region = gAgent.getRegion();
+        if (region)
         {
-            // decline p2p voice, via the webrtc-style "decline p2p" mechanism.
-            LLVoiceP2PIncomingCallInterfacePtr call = LLVoiceClient::getInstance()->getIncomingCallInterface(payload["voice_channel_info"]);
-            if (call)
+            std::string url = region->getCapability("ChatSessionRequest");
+            if (url.empty())
             {
-                call->declineInvite();
+                LL_WARNS("IMVIEW") << "No ChatSessionRequest capability; can't decline "
+                                   << (p2p ? "P2P call" : "invitation") << " for session " << session_id << LL_ENDL;
             }
             else
             {
-                // webrtc-style decline.
-                LLViewerRegion *region = gAgent.getRegion();
-                if (region)
-                {
-                    std::string url = region->getCapability("ChatSessionRequest");
-
-                    LLSD data;
-                    data["method"]     = "decline p2p voice";
-                    data["session-id"] = session_id;
-
-                    LLCoreHttpUtil::HttpCoroutineAdapter::messageHttpPost(url, data, "P2P declined", "P2P decline failed.");
-                }
-            }
-        }
-        else
-        {
-            LLViewerRegion *region = gAgent.getRegion();
-            if (region)
-            {
-                std::string url = region->getCapability("ChatSessionRequest");
-
                 LLSD data;
-                data["method"]     = "decline invitation";
+                data["method"]     = p2p ? "decline p2p voice" : "decline invitation";
                 data["session-id"] = session_id;
 
-                LLCoreHttpUtil::HttpCoroutineAdapter::messageHttpPost(url, data, "Invitation declined", "Invitation decline failed.");
+                sPostDecline(url, data,
+                             p2p ? "P2P declined" : "Invitation declined",
+                             p2p ? "P2P decline failed." : "Invitation decline failed.");
             }
         }
     }
@@ -3153,11 +3271,19 @@ void LLIMMgr::addMessage(
     bool is_region_msg,
     U32 timestamp,  // May be zero
     LLUUID display_id,
-    std::string_view display_name)
+    std::string_view display_name,
+    const LLSD& original_text)
 {
     LLUUID other_participant_id = target_id;
     std::string message_display_name = (display_name.empty()) ? from : std::string(display_name);
-    if (display_id.isNull() && (display_name.empty()))
+
+    // System notices use the participant UUID for session routing only; their model
+    // identity stays null so they render and reconcile as system rows.
+    if (message_display_name == SYSTEM_FROM)
+    {
+        display_id = LLUUID::null;
+    }
+    else if (display_id.isNull() && display_name.empty())
     {
         display_id = other_participant_id;
     }
@@ -3275,14 +3401,27 @@ void LLIMMgr::addMessage(
 
     if (!LLMuteList::getInstance()->isMuted(other_participant_id, LLMute::flagTextChat) && !skip_message)
     {
-        LLIMModel::instance().addMessage(new_session_id, message_display_name, display_id, msg, true, is_region_msg, timestamp);
+        // Online direct timestamps describe receipt; offline timestamps describe
+        // the saved send. Preserve that distinction through translation.
+        const bool incoming_direct = LLChatServiceHistory::isPersistedDirectDialog(dialog) &&
+            !is_region_msg && message_display_name != SYSTEM_FROM &&
+            other_participant_id.notNull() && other_participant_id != gAgentID;
+        if (incoming_direct)
+        {
+            // Incoming activity shares the outgoing quiet deadline before reconciliation.
+            LLChatServiceHistory::noteDirectMessageActivity(other_participant_id);
+        }
+        LLIMModel::instance().addMessage(new_session_id, message_display_name, display_id, msg, true, is_region_msg, timestamp,
+                                       incoming_direct
+                                           ? LLChatServiceHistoryCore::incomingContext(original_text, !is_offline_msg)
+                                           : LLSD());
     }
 
     // Open conversation floater if offline messages are present
     if (is_offline_msg && !skip_message)
     {
         LLFloaterReg::showInstance("im_container");
-        LLFloaterReg::getTypedInstance<LLFloaterIMContainer>("im_container")->
+        LLFloaterIMContainer::getInstance()->
                 flashConversationItemWidget(new_session_id, true, LLUrlRegistry::getInstance()->containsAgentMention(msg));
     }
 }
@@ -3300,7 +3439,7 @@ void LLIMMgr::addSystemMessage(const LLUUID& session_id, const std::string& mess
         LLChat chat(message);
         chat.mSourceType = CHAT_SOURCE_SYSTEM;
 
-        LLFloaterIMNearbyChat* nearby_chat = LLFloaterReg::findTypedInstance<LLFloaterIMNearbyChat>("nearby_chat");
+        LLFloaterIMNearbyChat* nearby_chat = LLFloaterIMNearbyChat::findInstance();
         if (nearby_chat)
         {
             nearby_chat->addMessage(chat);
@@ -4355,4 +4494,3 @@ LLHTTPRegistration<LLViewerChatterBoxSessionUpdate>
 LLHTTPRegistration<LLViewerChatterBoxInvitation>
     gHTTPRegistrationMessageChatterBoxInvitation(
         "/message/ChatterBoxInvitation");
-

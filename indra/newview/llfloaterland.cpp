@@ -2412,11 +2412,11 @@ bool LLPanelLandAccess::postBuild()
     mGroupAccessCheck = getChild<LLUICtrl>("GroupCheck");
     mGroupAccessCheck->setCommitCallback(onCommitGroupCheck, this);
     mTemporaryPassCombo = getChild<LLComboBox>("pass_combo");
-    mGroupAccessCheck->setCommitCallback(onCommitAny, this);
+    mTemporaryPassCombo->setCommitCallback(onCommitAny, this);
     mTemporaryPassPriceSpin = getChild<LLUICtrl>("PriceSpin");
-    mGroupAccessCheck->setCommitCallback(onCommitAny, this);
+    mTemporaryPassPriceSpin->setCommitCallback(onCommitAny, this);
     mTemporaryPassHourSpin = getChild<LLUICtrl>("HoursSpin");
-    mGroupAccessCheck->setCommitCallback(onCommitAny, this);
+    mTemporaryPassHourSpin->setCommitCallback(onCommitAny, this);
 
     mAllowText = getChild<LLUICtrl>("AllowedText");
     mBanText = getChild<LLUICtrl>("BanCheck");
@@ -2657,8 +2657,6 @@ void LLPanelLandAccess::refresh_ui()
     mTemporaryPassCombo->setEnabled(false);
     mTemporaryPassPriceSpin->setEnabled(false);
     mTemporaryPassHourSpin->setEnabled(false);
-    mListAccess->setEnabled(false);
-    mListBanned->setEnabled(false);
     mBtnAddAllowed->setEnabled(false);
     mBtnRemoveAllowed->setEnabled(false);
     mBtnAddBanned->setEnabled(false);
@@ -2700,7 +2698,6 @@ void LLPanelLandAccess::refresh_ui()
             }
             mTemporaryPassCheck->setEnabled(false);
             mTemporaryPassCombo->setEnabled(false);
-            mListAccess->setEnabled(false);
         }
         else
         {
@@ -2733,6 +2730,11 @@ void LLPanelLandAccess::refresh_ui()
         mBtnAddBanned->setEnabled(can_manage_banned && banned_list_count < PARCEL_MAX_ACCESS_LIST);
         has_selected = (mListBanned && mListBanned->getSelectionInterface()->getFirstSelectedIndex() >= 0);
         mBtnRemoveBanned->setEnabled(can_manage_banned && has_selected);
+    }
+    else
+    {
+        mListAccess->setEnabled(false);
+        mListBanned->setEnabled(false);
     }
 }
 

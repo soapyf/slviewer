@@ -28,6 +28,7 @@
 #define LL_LLIMVIEW_H
 
 #include "../llui/lldockablefloater.h"
+#include "llchatservicehistory.h"
 #include "lleventtimer.h"
 #include "llinstantmessage.h"
 
@@ -51,6 +52,22 @@ class LLSessionTimeoutTimer : public LLEventTimer
 public:
     LLSessionTimeoutTimer(const LLUUID& session_id, F32 period) : LLEventTimer(period), mSessionId(session_id) {}
     virtual ~LLSessionTimeoutTimer() {};
+    /* virtual */ bool tick();
+
+private:
+    LLUUID mSessionId;
+};
+
+/**
+ * Sends the start request for a session that couldn't be started when it was
+ * created (no region yet, or the region had no capabilities yet), once it can.
+ */
+class LLSessionStartRetryTimer : public LLEventTimer
+{
+public:
+    static constexpr F32 RETRY_PERIOD = 1.f;
+
+    LLSessionStartRetryTimer(const LLUUID& session_id) : LLEventTimer(RETRY_PERIOD), mSessionId(session_id) {}
     /* virtual */ bool tick();
 
 private:
@@ -85,6 +102,10 @@ public:
 
         void initVoiceChannel(const LLSD &voiceChannelInfo = LLSD());
 
+        // Tells the server about the session, if it needs to be told.
+        // Returns false if that has to wait (see LLSessionStartRetryTimer).
+        bool startSession();
+
         void sessionInitReplyReceived(const LLUUID& new_session_id);
         void addMessagesFromHistoryCache(const std::list<LLSD>& history);        // From local file
         void addMessagesFromServerHistory(const LLSD& history, const std::string& target_from, const std::string& target_message, U32 timestamp);  // From chat server
@@ -116,7 +137,16 @@ public:
         /** ad-hoc sessions involve sophisticated chat history file naming schemes */
         void buildHistoryFileName();
 
+        // Direct history is an asynchronous overlay; these operations never discard live rows.
         void loadHistory();
+        void replaceHistoricalMessages(const chat_message_list_t& history);
+
+        // Account deletion is the explicit exception that clears both live and historical rows.
+        void clearForHistoryDeletion();
+        bool isChatHistoryLoading() const
+        {
+            return mChatServiceHistory.isLoading();
+        }
 
         LLUUID mSessionID;
         std::string mName;
@@ -141,17 +171,14 @@ public:
 
         chat_message_list_t mMsgs;
 
+        // Historical rows are replaced as one overlay so live rows remain untouched.
+        LLChatServiceHistory::History mChatServiceHistory;
+
         LLVoiceChannel* mVoiceChannel;
         LLIMSpeakerMgr* mSpeakers;
-        bool            mP2PAsAdhocCall;
 
         bool mSessionInitialized;
 
-        //true if calling back the session URI after the session has closed is possible.
-        //Currently this will be false only for PSTN P2P calls.
-        bool mCallBackEnabled;
-
-        bool mTextIMPossible;
         bool mStartCallOnInitialize;
 
         //if IM session is created for a voice call
@@ -182,6 +209,9 @@ public:
      * Returns NULL if the session does not exist
      */
     LLIMSession* findIMSession(const LLUUID& session_id) const;
+
+    // Reload every model-owned direct session, including sessions without an open floater.
+    void reloadDirectHistories();
 
     /**
      * Find an Ad-Hoc IM Session with specified participants
@@ -226,6 +256,7 @@ public:
      * Add a message to an IM Model - the message is saved in a message store associated with a session specified by session_id
      * and also saved into a file if log2file is specified.
      * It sends new message signal for each added message.
+     * history_context carries ChatService metadata through delivery and translation.
      */
     void addMessage(const LLUUID& session_id,
                     const std::string& from,
@@ -233,7 +264,8 @@ public:
                     const std::string& utf8_text,
                     bool log2file = true,
                     bool is_region_msg = false,
-                    U32 time_stamp = 0);
+                    U32 time_stamp = 0,
+                    LLSD history_context = LLSD());
 
     void processAddingMessage(const LLUUID& session_id,
                     const std::string& from,
@@ -241,13 +273,15 @@ public:
                     const std::string& utf8_text,
                     bool log2file,
                     bool is_region_msg,
-                    U32 time_stamp);
+                    U32 time_stamp,
+                    LLSD history_context = LLSD());
 
     /**
      * Similar to addMessage(...) above but won't send a signal about a new message added
      */
     LLIMModel::LLIMSession* addMessageSilently(const LLUUID& session_id, const std::string& from, const LLUUID& from_id,
-        const std::string& utf8_text, bool log2file = true, bool is_region_msg = false, U32 timestamp = 0);
+        const std::string& utf8_text, bool log2file = true, bool is_region_msg = false, U32 timestamp = 0,
+        LLSD history_context = LLSD());
 
     /**
      * Add a system message to an IM Model
@@ -298,8 +332,21 @@ public:
     const std::string& getHistoryFileName(const LLUUID& session_id) const;
 
     static void sendLeaveSession(const LLUUID& session_id, const LLUUID& other_participant_id);
-    static bool sendStartSession(const LLUUID& temp_session_id, const LLUUID& other_participant_id,
-                          const uuid_vec_t& ids, EInstantMessage dialog, bool p2p_as_adhoc_call);
+    enum EStartSession
+    {
+        START_NOT_NEEDED, // the server needs nothing: the session is ready
+        START_SENT,       // the session waits for the server's reply
+        START_DEFERRED    // can't be sent yet (no region or capability)
+    };
+    static EStartSession sendStartSession(const LLUUID& temp_session_id, const LLUUID& other_participant_id,
+                                          const uuid_vec_t& ids, EInstantMessage dialog);
+
+    // How "start p2p voice" is sent to the region's ChatSessionRequest
+    // capability: a coroutine posting it, unless a test replaces it to see
+    // what is sent.
+    typedef void (*start_p2p_voice_fn_t)(const std::string& url, const LLUUID& session_id,
+                                         const LLUUID& other_participant_id);
+    static start_p2p_voice_fn_t sStartP2PVoice;
     static void sendTypingState(LLUUID session_id, LLUUID other_participant_id, bool typing);
     static void sendMessage(const std::string& utf8_text, const LLUUID& im_session_id,
                                 const LLUUID& other_participant_id, EInstantMessage dialog);
@@ -370,7 +417,8 @@ public:
                     bool is_region_msg = false,
                     U32 timestamp = 0,
                     LLUUID display_id = LLUUID::null,
-                    std::string_view display_name = "");
+                    std::string_view display_name = "",
+                    const LLSD& original_text = LLSD());
 
     void addSystemMessage(const LLUUID& session_id, const std::string& message_name, const LLSD& args);
 
@@ -613,6 +661,16 @@ public:
     static void onStartIM(void* user_data);
 
     static void processCallResponse(S32 response, const LLSD& payload);
+
+    // Declines an invitation that went unanswered for the dialog's lifetime.
+    static void declineUnanswered(const LLSD& payload);
+
+    // How a decline is posted to the region's ChatSessionRequest capability:
+    // LLCoreHttpUtil::HttpCoroutineAdapter::messageHttpPost(), unless a test
+    // replaces it to see what is posted.
+    typedef void (*post_decline_fn_t)(const std::string& url, const LLSD& body,
+                                      const std::string& success, const std::string& failure);
+    static post_decline_fn_t sPostDecline;
 private:
     void setCallerName(const std::string& ui_title,
         const std::string& ui_label,

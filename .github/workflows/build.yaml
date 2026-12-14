@@ -108,7 +108,7 @@ jobs:
       # over variants, let GitHub distribute variants over multiple hosts.
       variants: ${{ matrix.configuration }}
       # Pass USE_VELOPACK to CMake when using Velopack installer (default) - Windows and macOS
-      autobuild_configure_parameters: ${{ (contains(matrix.runner, 'windows') || contains(matrix.runner, 'macos')) && (github.event.inputs.installer_type || 'velopack') == 'velopack' && '-- -DUSE_VELOPACK:BOOL=ON' || '' }}
+      autobuild_configure_parameters: ${{ matrix.build_variant == 'Viewer' && (contains(matrix.runner, 'windows') || contains(matrix.runner, 'macos')) && (github.event.inputs.installer_type || 'velopack') == 'velopack' && '-- -DUSE_VELOPACK:BOOL=ON' || '' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -167,7 +167,7 @@ jobs:
           sudo apt install -y \
             libpulse-dev libunwind-dev \
             libgl1-mesa-dev libglu1-mesa-dev libxinerama-dev \
-            libxcursor-dev libxfixes-dev libgstreamer1.0-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev ninja-build libxft-dev \
             libpipewire-0.3-dev libdbus-1-dev libvlc-dev \
             libosmesa6-dev
@@ -178,17 +178,21 @@ jobs:
       - name: Determine source branch
         id: which-branch
         uses: secondlife/viewer-build-util/which-branch@v2
+        env:
+          # which_branch.py writes PR text to $GITHUB_OUTPUT using the default
+          # encoding, which is cp1252 on Windows; force UTF-8.
+          PYTHONUTF8: "1"
         with:
           token: ${{ github.token }}
 
       - name: Setup .NET for Velopack
-        if: (runner.os == 'Windows' || runner.os == 'macOS') && (github.event.inputs.installer_type || 'velopack') == 'velopack'
+        if: matrix.build_variant == 'Viewer' && (runner.os == 'Windows' || runner.os == 'macOS') && (github.event.inputs.installer_type || 'velopack') == 'velopack'
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '9.0.x'
 
       - name: Install Velopack CLI
-        if: (runner.os == 'Windows' || runner.os == 'macOS') && (github.event.inputs.installer_type || 'velopack') == 'velopack'
+        if: matrix.build_variant == 'Viewer' && (runner.os == 'Windows' || runner.os == 'macOS') && (github.event.inputs.installer_type || 'velopack') == 'velopack'
         shell: bash
         run: dotnet tool install -g vpk
 
@@ -387,7 +391,7 @@ jobs:
     steps:
       - name: Sign and package Windows viewer
         if: env.AZURE_KEY_VAULT_URI && env.AZURE_CERT_NAME && env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET && env.AZURE_TENANT_ID
-        uses: secondlife/viewer-build-util/sign-pkg-windows@v2.1.0
+        uses: secondlife/viewer-build-util/sign-pkg-windows@36042b6c29e2ceb4f578628df7cd48f80e83f29c
         with:
           vault_uri: "${{ env.AZURE_KEY_VAULT_URI }}"
           cert_name: "${{ env.AZURE_CERT_NAME }}"
@@ -434,7 +438,7 @@ jobs:
 
       - name: Sign and package Mac viewer
         if: env.SIGNING_CERT_MACOS && env.SIGNING_CERT_MACOS_IDENTITY && env.SIGNING_CERT_MACOS_PASSWORD && steps.note-creds.outputs.note_user && steps.note-creds.outputs.note_pass && steps.note-creds.outputs.note_team
-        uses: secondlife/viewer-build-util/sign-pkg-mac@v2.1.0
+        uses: secondlife/viewer-build-util/sign-pkg-mac@36042b6c29e2ceb4f578628df7cd48f80e83f29c
         with:
           channel: ${{ needs.build.outputs.viewer_channel }}
           imagename: ${{ needs.build.outputs.imagename }}
@@ -476,7 +480,7 @@ jobs:
           tar -xJf "${{ needs.build.outputs.viewer_channel }}.sym.tar.xz" -C _artifacts
       - name: Post Windows symbols
         if: env.BUGSPLAT_DATABASE && env.SYMBOL_UPLOAD_CLIENT_ID
-        uses: BugSplat-Git/symbol-upload@e019eb5090a6cd589268b9119e09cf4a18ace9ad
+        uses: BugSplat-Git/symbol-upload@63a9d67e0d581f4b314d61327ce0e74b77f74823
         with:
           clientId: "${{ env.SYMBOL_UPLOAD_CLIENT_ID }}"
           clientSecret: "${{ env.SYMBOL_UPLOAD_CLIENT_SECRET }}"
@@ -520,7 +524,7 @@ jobs:
           done
       - name: Post Mac symbols
         if: env.BUGSPLAT_DATABASE && env.SYMBOL_UPLOAD_CLIENT_ID
-        uses: BugSplat-Git/symbol-upload@e019eb5090a6cd589268b9119e09cf4a18ace9ad
+        uses: BugSplat-Git/symbol-upload@63a9d67e0d581f4b314d61327ce0e74b77f74823
         with:
           clientId: "${{ env.SYMBOL_UPLOAD_CLIENT_ID }}"
           clientSecret: "${{ env.SYMBOL_UPLOAD_CLIENT_SECRET }}"

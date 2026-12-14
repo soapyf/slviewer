@@ -409,6 +409,11 @@ U32 LLVOVolume::processUpdateMessage(LLMessageSystem *mesgsys,
                     }
 
                     gPipeline.markTextured(mDrawable);
+                    if (LLSpatialGroup* group = mDrawable->getSpatialGroup())
+                    {
+                        group->dirtyGeom();
+                        gPipeline.markRebuild(group);
+                    }
                     mFaceMappingChanged = true;
                     mTexAnimMode = 0;
                 }
@@ -513,6 +518,11 @@ U32 LLVOVolume::processUpdateMessage(LLMessageSystem *mesgsys,
                 }
 
                 gPipeline.markTextured(mDrawable);
+                if (LLSpatialGroup* group = mDrawable->getSpatialGroup())
+                {
+                    group->dirtyGeom();
+                    gPipeline.markRebuild(group);
+                }
                 mFaceMappingChanged = true;
                 mTexAnimMode = 0;
             }
@@ -2601,7 +2611,7 @@ LLVector3 LLVOVolume::getApproximateFaceNormal(U8 face_id)
             result.add(face.mNormals[i]);
         }
 
-        LLVector3 ret(result.getF32ptr());
+        ret.set(result.getF32ptr());
         ret = volumeDirectionToAgent(ret);
         ret.normVec();
     }

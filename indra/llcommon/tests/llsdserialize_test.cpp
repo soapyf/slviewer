@@ -69,6 +69,58 @@ std::vector<U8> string_to_vector(const std::string& str)
 
 namespace tut
 {
+    struct TestLLUZipHelper
+    {
+    };
+
+    typedef test_group<TestLLUZipHelper> TestLLUZipHelperGroup;
+    typedef TestLLUZipHelperGroup::object TestLLUZipHelperObject;
+    TestLLUZipHelperGroup gTestLLUZipHelperGroup("LLSD zip size limits");
+
+    template<> template<>
+    void TestLLUZipHelperObject::test<1>()
+    {
+        LLSD input("size limit boundary");
+        std::string compressed = zip_llsd(input);
+        std::ostringstream serialized;
+        LLSDSerialize::toBinary(input, serialized);
+        const size_t output_size = serialized.str().size();
+        const U8* compressed_data = reinterpret_cast<const U8*>(compressed.data());
+        const S32 compressed_size = static_cast<S32>(compressed.size());
+
+        LLSD output;
+        ensure_equals("below limit", LLUZipHelper::unzip_llsd(output, compressed_data, compressed_size, output_size - 1),
+                      LLUZipHelper::ZR_SIZE_ERROR);
+        ensure_equals("at limit", LLUZipHelper::unzip_llsd(output, compressed_data, compressed_size, output_size),
+                      LLUZipHelper::ZR_OK);
+        ensure_equals("above limit", LLUZipHelper::unzip_llsd(output, compressed_data, compressed_size, output_size + 1),
+                      LLUZipHelper::ZR_OK);
+        ensure_equals("unpacked value", output, input);
+    }
+
+    template<> template<>
+    void TestLLUZipHelperObject::test<2>()
+    {
+        LLSD small_input("under the default limit");
+        std::string small_compressed = zip_llsd(small_input);
+        LLSD output;
+        ensure_equals("small input uses the default limit",
+                      LLUZipHelper::unzip_llsd(output,
+                                               reinterpret_cast<const U8*>(small_compressed.data()),
+                                               static_cast<S32>(small_compressed.size())),
+                      LLUZipHelper::ZR_OK);
+        ensure_equals("unpacked small value", output, small_input);
+
+        std::vector<U8> large_payload(4 * 1024 * 1024, 0);
+        LLSD large_input(large_payload);
+        std::string large_compressed = zip_llsd(large_input);
+        ensure_equals("oversized expansion uses the default limit",
+                      LLUZipHelper::unzip_llsd(output,
+                                               reinterpret_cast<const U8*>(large_compressed.data()),
+                                               static_cast<S32>(large_compressed.size())),
+                      LLUZipHelper::ZR_SIZE_ERROR);
+    }
+
     struct sd_xml_data
     {
         sd_xml_data()
@@ -187,6 +239,11 @@ namespace tut
         mSD = 3287.4387;
         expected = "<llsd><real>3287</real></llsd>\n";
         xml_test("no decimal real number", expected);
+
+        mFormatter->realFormat("%0300.2f");
+        mSD = 1.0;
+        expected = "<llsd><real>" + std::string(296, '0') + "1.00</real></llsd>\n";
+        xml_test("long real format", expected);
     }
 
     template<> template<>
@@ -2234,16 +2291,66 @@ namespace tut
                         { return LLSDSerialize::fromNotation(data, istr, max_bytes) > 0; });
     }
 
-/*==========================================================================*|
     template<> template<>
-    void TestPythonCompatibleObject::test<13>()
+    void sd_xml_object::test<13>()
     {
-        set_test_name("from Python binary using fromBinary()");
-        // We don't expect this to work because format_binary() emits a
-        // header, but fromBinary() won't recognize a header.
-        fromPythonUsing("format_binary",
-                        [](std::istream& istr, LLSD& data, llssize max_bytes)
-                        { return LLSDSerialize::fromBinary(data, istr, max_bytes) > 0; });
+        // Streaming integer values while the formatter's stream precision
+        // is set to 25 (done internally by LLSDXMLFormatter::format()
+        // to preserve TypeReal round-tripping) must not corrupt std::num_put's
+        // internal sprintf_s buffer sizing.
+        std::string expected;
+
+        // Boundary integer values most likely to stress internal
+        // format-string / buffer-size computations.
+        mSD = (LLSD::Integer)0;
+        expected = "<llsd><integer>0</integer></llsd>\n";
+        xml_test("integer zero under high precision", expected);
+
+        mSD = (LLSD::Integer)-1;
+        expected = "<llsd><integer>-1</integer></llsd>\n";
+        xml_test("negative integer under high precision", expected);
+
+        mSD = std::numeric_limits<LLSD::Integer>::max();
+        expected = "<llsd><integer>" + std::to_string(std::numeric_limits<LLSD::Integer>::max())
+            + "</integer></llsd>\n";
+        xml_test("INT_MAX under high precision", expected);
+
+        mSD = std::numeric_limits<LLSD::Integer>::min();
+        expected = "<llsd><integer>" + std::to_string(std::numeric_limits<LLSD::Integer>::min())
+            + "</integer></llsd>\n";
+        xml_test("INT_MIN under high precision", expected);
+
+        // Non-boolalpha boolean path also streams a raw int (0/1) while
+        // precision(25) is active - exercise it explicitly here too.
+        mFormatter->boolalpha(false);
+        mSD = true;
+        expected = "<llsd><boolean>1</boolean></llsd>\n";
+        xml_test("bool-as-int under high precision", expected);
+
+        // Nested/repeated formatting: many integers interleaved with reals
+        // in the same ostream, matching the real-world pattern in
+        // LLVOCache::writeGenericExtrasToCache where a single stream is
+        // reused across many map/array entries containing both ints and
+        // reals, repeatedly entering and leaving the TypeReal precision(25)
+        // context.
+        LLSD array = LLSD::emptyArray();
+        for (S32 i = 0; i < 200; ++i)
+        {
+            LLSD entry = LLSD::emptyMap();
+            entry["index"] = i;
+            entry["neg"] = -i;
+            entry["big"] = std::numeric_limits<LLSD::Integer>::max() - i;
+            entry["value"] = (LLSD::Real)(i)+0.123456789012345;
+            array.append(entry);
+        }
+        mSD = array;
+
+        std::ostringstream ostr;
+        S32 rv = mFormatter->format(mSD, ostr);
+        ensure_equals("stress integer/real interleave returns success", rv, (S32)(1 + 200 * 5));
+        std::istringstream istr(ostr.str());
+        LLSD parsed;
+        ensure_equals("stress output parses all entries", LLSDSerialize::fromXML(parsed, istr), rv);
+        ensure_equals("stress integer/real interleave round-trip", parsed, mSD);
     }
-|*==========================================================================*/
 }

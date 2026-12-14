@@ -32,6 +32,9 @@
 #include "llstreamtools.h" // for fullread
 
 #include <iostream>
+#include <cstdarg>
+#include <locale.h>
+#include <vector>
 #include "apr_base64.h"
 
 #include <boost/iostreams/device/array.hpp>
@@ -54,9 +57,13 @@
 #include "lluri.h"
 
 // File constants
-static const size_t MAX_HDR_LEN = 20;
-static const S32 UNZIP_LLSD_MAX_DEPTH = 96;
-static const char LEGACY_NON_HEADER[] = "<llsd>";
+static constexpr size_t MAX_HDR_LEN = 20;
+static constexpr S32 UNZIP_LLSD_MAX_DEPTH = 96;
+static constexpr size_t UZIP_SIZE_WARN_THRESHOLD = 128 * 1024 * 1024; // 128 MB
+static constexpr size_t MIN_UNZIPPED_SIZE_CEILING = 1024 * 512;
+static constexpr size_t MAX_UNZIPPED_SIZE_CEILING = UZIP_SIZE_WARN_THRESHOLD * 4;
+static constexpr size_t MAX_UNZIPPED_EXPANSION_RATIO = 1000;
+static constexpr char LEGACY_NON_HEADER[] = "<llsd>";
 const std::string LLSD_BINARY_HEADER("LLSD/Binary");
 const std::string LLSD_XML_HEADER("LLSD/XML");
 const std::string LLSD_NOTATION_HEADER("llsd/notation");
@@ -64,6 +71,159 @@ const std::string LLSD_NOTATION_HEADER("llsd/notation");
 //used to deflate a gzipped asset (currently used for navmeshes)
 #define windowBits 15
 #define ENABLE_ZLIB_GZIP 32
+
+namespace
+{
+    // Locale-independent formatting/parsing support, scoped strictly to LLSD
+    // serialization. This intentionally does NOT touch llformat()/global
+    // setlocale() state - LLSD text (XML/Notation) must always use '.' as
+    // the decimal separator and no digit grouping, regardless of the
+    // process's ambient locale, both for correctness (LLSD is a wire/file
+    // format, not user-facing text) and to avoid a known MSVC STL/CRT crash
+    // where a non-classic locale's num_put facet can overflow an internal
+    // sprintf_s buffer.
+    //
+    // NOTE: llformat() itself is left untouched - some of its callers may
+    // intentionally want locale-specific (user-facing) output, so changing
+    // its behavior globally needs separate, careful consideration.
+#if LL_WINDOWS
+    using classic_locale_t = _locale_t;
+    classic_locale_t make_classic_locale() { return _create_locale(LC_ALL, "C"); }
+    void free_classic_locale(classic_locale_t l) { if (l) _free_locale(l); }
+#else
+    using classic_locale_t = locale_t;
+    classic_locale_t make_classic_locale() { return newlocale(LC_ALL_MASK, "C", (locale_t)0); }
+    void free_classic_locale(classic_locale_t l) { if (l) freelocale(l); }
+#endif
+
+    struct ClassicLocaleHolder
+    {
+        classic_locale_t handle;
+        ClassicLocaleHolder() : handle(make_classic_locale()) {}
+        ~ClassicLocaleHolder() { free_classic_locale(handle); }
+        ClassicLocaleHolder(const ClassicLocaleHolder&) = delete;
+        ClassicLocaleHolder& operator=(const ClassicLocaleHolder&) = delete;
+    };
+
+    classic_locale_t llsd_thread_classic_locale()
+    {
+        static thread_local ClassicLocaleHolder sLocale;
+        return sLocale.handle;
+    }
+
+#if LL_LINUX
+    // glibc has no vsnprintf_l(); uselocale() is the POSIX thread-local
+    // equivalent, scoped here via a depth counter so nested/recursive LLSD
+    // format_impl()/doParse() calls only pay the uselocale() cost once per
+    // top-level call, not once per value.
+    thread_local int tLLSDClassicLocaleDepth = 0;
+    thread_local locale_t tLLSDPrevLocale = (locale_t)0;
+#endif
+
+    // vsnprintf using the classic "C" locale, regardless of ambient
+    // setlocale()/thread locale state. Thread-safe: each thread has its own
+    // cached locale object; no shared mutable state is mutated by this call
+    // itself (Linux relies on an active LLSDClassicLocaleGuard having
+    // already called uselocale() for this thread - see below).
+    int llsd_classic_vsnprintf(char* buffer, size_t size, const char* fmt, va_list args)
+    {
+        classic_locale_t loc = llsd_thread_classic_locale();
+        if (!loc)
+        {
+            return vsnprintf(buffer, size, fmt, args);
+        }
+#if LL_WINDOWS
+        return _vsnprintf_s_l(buffer, size, _TRUNCATE, fmt, loc, args);
+#elif LL_DARWIN
+        return vsnprintf_l(buffer, size, loc, fmt, args);
+#else
+        // LL_LINUX: correctness here depends on LLSDClassicLocaleGuard
+        // having called uselocale(loc) for the current thread already.
+        return vsnprintf(buffer, size, fmt, args);
+#endif
+    }
+
+    std::string llsd_format_classic(const char* fmt, ...)
+    {
+#if LL_WINDOWS
+        classic_locale_t loc = llsd_thread_classic_locale();
+        va_list args;
+        va_start(args, fmt);
+        int n = loc ? _vscprintf_l(fmt, loc, args) : _vscprintf(fmt, args);
+        va_end(args);
+        if (n < 0)
+        {
+            return std::string();
+        }
+        std::vector<char> buffer(static_cast<size_t>(n) + 1);
+        va_start(args, fmt);
+        llsd_classic_vsnprintf(buffer.data(), buffer.size(), fmt, args);
+        va_end(args);
+        return std::string(buffer.data(), static_cast<size_t>(n));
+#else
+        char buffer[256]; /* Flawfinder: ignore */
+        va_list args;
+        va_start(args, fmt);
+        int n = llsd_classic_vsnprintf(buffer, sizeof(buffer), fmt, args);
+        va_end(args);
+        if (n < 0)
+        {
+            return std::string();
+        }
+        if (static_cast<size_t>(n) >= sizeof(buffer))
+        {
+            std::vector<char> big(n + 1);
+            va_start(args, fmt);
+            llsd_classic_vsnprintf(big.data(), big.size(), fmt, args);
+            va_end(args);
+            return std::string(big.data(), n);
+        }
+        return std::string(buffer, n);
+#endif
+    }
+}
+
+// RAII guard: forces the classic "C" locale for the duration of its scope,
+// for both llsd_format_classic() (C runtime formatting) and any std::ostream/
+// std::istream passed to imbueClassic(). Scoped once per top-level
+// LLSDFormatter::format()/LLSDParser::parse() call - see those for usage.
+LLSDParser::LLSDClassicLocaleGuard::LLSDClassicLocaleGuard()
+{
+#if LL_LINUX
+    if (tLLSDClassicLocaleDepth++ == 0)
+    {
+        tLLSDPrevLocale = uselocale(llsd_thread_classic_locale());
+    }
+#endif
+}
+
+LLSDParser::LLSDClassicLocaleGuard::LLSDClassicLocaleGuard(std::ios_base& stream)
+    : mStream(&stream)
+    , mPrevStreamLocale(stream.getloc())
+{
+#if LL_LINUX
+    if (tLLSDClassicLocaleDepth++ == 0)
+    {
+        tLLSDPrevLocale = uselocale(llsd_thread_classic_locale());
+    }
+#endif
+    mStream->imbue(std::locale::classic());
+}
+
+LLSDParser::LLSDClassicLocaleGuard::~LLSDClassicLocaleGuard()
+{
+    if (mStream)
+    {
+        mStream->imbue(mPrevStreamLocale);
+    }
+#if LL_LINUX
+    if (--tLLSDClassicLocaleDepth == 0)
+    {
+        uselocale(tLLSDPrevLocale);
+        tLLSDPrevLocale = (locale_t)0;
+    }
+#endif
+}
 
 // If we published this in llsdserialize.h, we could use it in the
 // implementation of LLSDOStreamer's operator<<().
@@ -389,6 +549,7 @@ LLSDParser::~LLSDParser()
 
 S32 LLSDParser::parse(std::istream& istr, LLSD& data, llssize max_bytes, S32 max_depth)
 {
+    LLSDClassicLocaleGuard locale_guard(istr);
     mCheckLimits = LLSDSerialize::SIZE_UNLIMITED != max_bytes;
     mMaxBytesLeft = max_bytes;
     return doParse(istr, data, max_depth);
@@ -398,6 +559,7 @@ S32 LLSDParser::parse(std::istream& istr, LLSD& data, llssize max_bytes, S32 max
 // Parse using routine to get() lines, faster than parse()
 S32 LLSDParser::parseLines(std::istream& istr, LLSD& data)
 {
+    LLSDClassicLocaleGuard locale_guard(istr);
     mCheckLimits = false;
     mParseLines = true;
     return doParse(istr, data);
@@ -1319,18 +1481,26 @@ void LLSDFormatter::realFormat(const std::string& format)
 
 S32 LLSDFormatter::format(const LLSD& data, std::ostream& ostr) const
 {
+    LLSDParser::LLSDClassicLocaleGuard locale_guard(ostr);
     // pass options captured by constructor
     return format(data, ostr, mOptions);
 }
 
 S32 LLSDFormatter::format(const LLSD& data, std::ostream& ostr, EFormatterOptions options) const
 {
+    LLSDParser::LLSDClassicLocaleGuard locale_guard(ostr);
     return format_impl(data, ostr, options, 0);
 }
 
 void LLSDFormatter::formatReal(LLSD::Real real, std::ostream& ostr) const
 {
-    std::string buffer = llformat(mRealFormat.c_str(), real);
+    if (mRealFormat.empty())
+    {
+        // Assumes ostr.imbue was called for locale independence.
+        ostr << real;
+        return;
+    }
+    std::string buffer = llsd_format_classic(mRealFormat.c_str(), real);
     ostr << buffer;
 }
 
@@ -2229,25 +2399,29 @@ std::string zip_llsd(LLSD& data)
 //decompress a block of LLSD from provided istream
 // not very efficient -- creats a copy of decompressed LLSD block in memory
 // and deserializes from that copy using LLSDSerialize
-LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data, std::istream& is, S32 size)
+LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data_out, std::istream& is, S32 size_in, size_t max_expected_size)
 {
-    std::unique_ptr<U8[]> in = std::unique_ptr<U8[]>(new(std::nothrow) U8[size]);
+    std::unique_ptr<U8[]> in = std::unique_ptr<U8[]>(new(std::nothrow) U8[size_in]);
     if (!in)
     {
         return ZR_MEM_ERROR;
     }
-    is.read((char*) in.get(), size);
+    is.read((char*) in.get(), size_in);
 
-    return unzip_llsd(data, in.get(), size);
+    return unzip_llsd(data_out, in.get(), size_in, max_expected_size);
 }
 
-LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data, const U8* in, S32 size)
+LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data_out, const U8* in, S32 size_in, size_t max_expected_size)
 {
     U8* result = NULL;
     llssize cur_size = 0;
     z_stream strm;
 
     constexpr U32 CHUNK = 1024 * 512;
+    if (max_expected_size == 0)
+    {
+        max_expected_size = llclamp(size_in * MAX_UNZIPPED_EXPANSION_RATIO, MIN_UNZIPPED_SIZE_CEILING, MAX_UNZIPPED_SIZE_CEILING);
+    }
 
     static thread_local std::unique_ptr<U8[]> out;
     if (!out)
@@ -2258,7 +2432,7 @@ LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data, const U8* in, S32
     strm.zalloc = Z_NULL;
     strm.zfree = Z_NULL;
     strm.opaque = Z_NULL;
-    strm.avail_in = size;
+    strm.avail_in = size_in;
     strm.next_in = const_cast<U8*>(in);
 
     S32 ret = inflateInit(&strm);
@@ -2295,6 +2469,18 @@ LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data, const U8* in, S32
 
         U32 have = CHUNK-strm.avail_out;
 
+        // Sanity-check the running decompressed size against the
+        // expectation before growing the buffer further.
+        if ((size_t)cur_size + (size_t)have > max_expected_size)
+        {
+            inflateEnd(&strm);
+            if (result)
+            {
+                free(result);
+            }
+            return ZR_SIZE_ERROR;
+        }
+
         U8* new_result = (U8*)realloc(result, cur_size + have);
         if (new_result == NULL)
         {
@@ -2325,11 +2511,19 @@ LLUZipHelper::EZipRresult LLUZipHelper::unzip_llsd(LLSD& data, const U8* in, S32
 
         boost::iostreams::stream<boost::iostreams::array_source> istrm(result_ptr, cur_size);
 
-        if (!LLSDSerialize::fromBinary(data, istrm, cur_size, UNZIP_LLSD_MAX_DEPTH))
+        if (!LLSDSerialize::fromBinary(data_out, istrm, cur_size, UNZIP_LLSD_MAX_DEPTH))
         {
             free(result);
             return ZR_PARSE_ERROR;
         }
+    }
+
+    if (cur_size > UZIP_SIZE_WARN_THRESHOLD)
+    {
+        // It is suspicious if we get such a big llsd block,
+        // but it is theoretically possible for something like
+        // inventory cache.
+        LL_WARNS() << "unzip_llsd unpacked more than " << UZIP_SIZE_WARN_THRESHOLD / (1024 * 1024) << " MB of data" << LL_ENDL;
     }
 
     free(result);

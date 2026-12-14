@@ -10,6 +10,9 @@ include(Linking)
 include(Boost)
 include(bugsplat)
 include(BuildPackagesInfo)
+# Luau isn't an autobuild package, so stage its license separately.
+file(MAKE_DIRECTORY "${AUTOBUILD_INSTALL_DIR}/LICENSES")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/luau.txt" "${AUTOBUILD_INSTALL_DIR}/LICENSES/luau.txt" COPYONLY)
 include(BuildVersion)
 include(CMakeCopyIfDifferent)
 include(CubemapToEquirectangularJS)
@@ -127,6 +130,8 @@ set(viewer_SOURCE_FILES
     llchathistory.cpp
     llchatitemscontainerctrl.cpp
     llchatmsgbox.cpp
+    llchatservicehistory.cpp
+    llchatservicehistorycore.cpp
     llchiclet.cpp
     llchicletbar.cpp
     llclassifiedinfo.cpp
@@ -190,7 +195,6 @@ set(viewer_SOURCE_FILES
     llfloaterabout.cpp
     llfloateravatarwelcomepack.cpp
     llfloaterbvhpreview.cpp
-    llfloateraddpaymentmethod.cpp
     llfloaterauction.cpp
     llfloaterautoreplacesettings.cpp
     llfloateravatarpicker.cpp
@@ -208,6 +212,7 @@ set(viewer_SOURCE_FILES
     llfloaterbuycurrencyhtml.cpp
     llfloaterbuyland.cpp
     llfloatercamera.cpp
+    llfloatercombatsettings.cpp
     llfloatercamerapresets.cpp
     llfloaterchangeitemthumbnail.cpp
     llfloaterchatmentionpicker.cpp
@@ -252,6 +257,7 @@ set(viewer_SOURCE_FILES
     llfloaterinspect.cpp
     llfloaterinventorysettings.cpp
     llfloaterinventorythumbnailshelper.cpp
+    llfloaterjoin.cpp
     llfloaterjoystick.cpp
     llfloaterlagmeter.cpp
     llfloaterland.cpp
@@ -319,6 +325,7 @@ set(viewer_SOURCE_FILES
     llfloaterurlentry.cpp
     llfloatervoicevolume.cpp
     llfloaterwebcontent.cpp
+    llfloaterwebmodal.cpp
     llfloaterwhitelistentry.cpp
     llfloaterwindowsize.cpp
     llfloaterworldmap.cpp
@@ -326,6 +333,7 @@ set(viewer_SOURCE_FILES
     llfollowcam.cpp
     llfriendcard.cpp
     llflyoutcombobtn.cpp
+    llflycam.cpp
     llgesturelistener.cpp
     llgesturemgr.cpp
     llgiveinventory.cpp
@@ -499,6 +507,7 @@ set(viewer_SOURCE_FILES
     llpanelplaceprofile.cpp
     llpanelplaces.cpp
     llpanelplacestab.cpp
+    llpanelpreferencegamecontrol.cpp
     llpanelpresetscamerapulldown.cpp
     llpanelpresetspulldown.cpp
     llpanelprimmediacontrols.cpp
@@ -812,6 +821,8 @@ set(viewer_HEADER_FILES
     llchathistory.h
     llchatitemscontainerctrl.h
     llchatmsgbox.h
+    llchatservicehistory.h
+    llchatservicehistorycore.h
     llchiclet.h
     llchicletbar.h
     llclassifiedinfo.h
@@ -875,7 +886,6 @@ set(viewer_HEADER_FILES
     llfloaterabout.h
     llfloateravatarwelcomepack.h
     llfloaterbvhpreview.h
-    llfloateraddpaymentmethod.h
     llfloaterauction.h
     llfloaterautoreplacesettings.h
     llfloateravatarpicker.h
@@ -896,6 +906,7 @@ set(viewer_HEADER_FILES
     llfloaterchangeitemthumbnail.h
     llfloaterchatmentionpicker.h
     llfloatercamera.h
+    llfloatercombatsettings.h
     llfloaterchatvoicevolume.h
     llfloaterclassified.h
     llfloatercolorpicker.h
@@ -940,6 +951,7 @@ set(viewer_HEADER_FILES
     llfloaterinspect.h
     llfloaterinventorysettings.h
     llfloaterinventorythumbnailshelper.h
+    llfloaterjoin.h
     llfloaterjoystick.h
     llfloaterlagmeter.h
     llfloaterland.h
@@ -1008,6 +1020,7 @@ set(viewer_HEADER_FILES
     llfloaterurlentry.h
     llfloatervoicevolume.h
     llfloaterwebcontent.h
+    llfloaterwebmodal.h
     llfloaterwhitelistentry.h
     llfloaterwindowsize.h
     llfloaterworldmap.h
@@ -1015,6 +1028,7 @@ set(viewer_HEADER_FILES
     llfollowcam.h
     llfriendcard.h
     llflyoutcombobtn.h
+    llflycam.h
     llgesturelistener.h
     llgesturemgr.h
     llgiveinventory.h
@@ -1062,6 +1076,7 @@ set(viewer_HEADER_FILES
     llinventoryitemslist.h
     llinventorylistener.h
     llinventorylistitem.h
+    llinventorycache.h
     llinventorymodel.h
     llinventorymodelbackgroundfetch.h
     llinventoryobserver.h
@@ -1177,6 +1192,7 @@ set(viewer_HEADER_FILES
     llpanelplaceprofile.h
     llpanelplaces.h
     llpanelplacestab.h
+    llpanelpreferencegamecontrol.h
     llpanelpresetscamerapulldown.h
     llpanelpresetspulldown.h
     llpanelprimmediacontrols.h
@@ -1756,6 +1772,7 @@ set(viewer_APPSETTINGS_FILES
     app_settings/toolbars.xml
     app_settings/trees.xml
     app_settings/viewerart.xml
+    app_settings/gamecontrollerdb.txt
     app_settings/message.xml
     ${CMAKE_SOURCE_DIR}/../scripts/messages/message_template.msg
     packages-info.txt
@@ -2379,6 +2396,27 @@ if (PACKAGE AND (RELEASE_CRASH_REPORTING OR NON_RELEASE_CRASH_REPORTING) AND VIE
             XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
             XCODE_ATTRIBUTE_DWARF_DSYM_FOLDER_PATH "${SYMBOLS_STAGING_DIR}/dSYMs")
 
+      # Prebuilt OpenAL ships dSYM in /lib/release.
+      if (USE_OPENAL)
+        add_custom_command(
+          OUTPUT "${SYMBOLS_STAGING_DIR}/dSYMs/libopenal.dylib.dSYM"
+                 "${SYMBOLS_STAGING_DIR}/dSYMs/libalut.dylib.dSYM"
+          COMMAND ${CMAKE_COMMAND} -E make_directory "${SYMBOLS_STAGING_DIR}/dSYMs"
+          COMMAND ${CMAKE_COMMAND} -E copy_directory
+                  "${ARCH_PREBUILT_DIRS_RELEASE}/libopenal.dylib.dSYM"
+                  "${SYMBOLS_STAGING_DIR}/dSYMs/libopenal.dylib.dSYM"
+          COMMAND ${CMAKE_COMMAND} -E copy_directory
+                  "${ARCH_PREBUILT_DIRS_RELEASE}/libalut.dylib.dSYM"
+                  "${SYMBOLS_STAGING_DIR}/dSYMs/libalut.dylib.dSYM"
+          COMMENT "Copying prebuilt OpenAL dSYMs into symbol staging directory"
+          VERBATIM
+          )
+        add_custom_target(copy_openal_dsyms DEPENDS
+          "${SYMBOLS_STAGING_DIR}/dSYMs/libopenal.dylib.dSYM"
+          "${SYMBOLS_STAGING_DIR}/dSYMs/libalut.dylib.dSYM"
+          )
+      endif ()
+
       add_custom_command(OUTPUT "${VIEWER_APP_XCARCHIVE}"
         COMMAND "zip"
         ARGS
@@ -2386,7 +2424,7 @@ if (PACKAGE AND (RELEASE_CRASH_REPORTING OR NON_RELEASE_CRASH_REPORTING) AND VIE
           "${VIEWER_APP_XCARCHIVE}"
             "${VIEWER_CHANNEL}"
           WORKING_DIRECTORY "${SYMBOLS_STAGING_DIR}/.."
-          DEPENDS "${VIEWER_BINARY_NAME}" llwebrtc
+          DEPENDS "${VIEWER_BINARY_NAME}" llwebrtc $<$<BOOL:${USE_OPENAL}>:copy_openal_dsyms>
           COMMENT "Generating ${VIEWER_APP_XCARCHIVE} for upload to BugSplat"
         )
       add_custom_target(generate_symbols DEPENDS
@@ -2402,90 +2440,81 @@ if (PACKAGE AND (RELEASE_CRASH_REPORTING OR NON_RELEASE_CRASH_REPORTING) AND VIE
 endif ()
 
 if (LL_TESTS)
-  # To add a viewer unit test, just add the test .cpp file below
-  # This creates a separate test project per file listed.
   include(LLAddBuildTest)
-  SET(viewer_TEST_SOURCE_FILES
-    llagentaccess.cpp
-    lldateutil.cpp
-#    llmediadataclient.cpp
-    lllogininstance.cpp
-    llremoteparcelrequest.cpp
-    llviewerhelputil.cpp
-    llversioninfo.cpp
-#    llvocache.cpp
-    llworldmap.cpp
-    llworldmipmap.cpp
-  )
+  include(LLAddGTest)
 
-  set_source_files_properties(
-    llworldmap.cpp
-    llworldmipmap.cpp
-    PROPERTIES
-    LL_TEST_ADDITIONAL_SOURCE_FILES
-    tests/llviewertexture_stub.cpp
-    #llviewertexturelist.cpp
-  )
-
-#  set_source_files_properties(
-#    llvocache.cpp
-#    PROPERTIES
-#    LL_TEST_ADDITIONAL_SOURCE_FILES ../llmessage/lldatapacker.cpp
-#    LL_TEST_ADDITIONAL_PROJECTS "llprimitive"
-#  )
-
-  set(test_libs
+  # UNIT TESTS
+  #
+  # Each viewer module gets its own executable, UNIT_TEST_newview_<module>,
+  # built from the module's source (and SOURCES) alone: no other viewer code
+  # is built in.  The rest of the viewer that the module calls is replaced
+  # by stubs, in the test or in gtests/stubs.  The viewer's libraries are
+  # linked.
+  set(viewer_unit_test_LIBRARIES
+    lllogin
+    llappearance
+    llprimitive
+    llplugin
+    llui
+    llxml
+    llmessage
+    llcorehttp
     llfilesystem
     llmath
     llcommon
-    llmessage
-    llcorehttp
-    llxml
-    llui
-    llplugin
-    llappearance
-    llprimitive
-    lllogin
-  )
+    )
+  set(viewer_unit_test_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/gtests/stubs
+    ${CMAKE_CURRENT_BINARY_DIR} # generated llversioninfovars.h
+    )
+  foreach (lib llmessage llaudio llcharacter llimage llinventory llplugin llprimitive llrender llui
+               llfilesystem llwindow lllogin llappearance)
+    list(APPEND viewer_unit_test_INCLUDE_DIRS $<TARGET_PROPERTY:${lib},INTERFACE_INCLUDE_DIRECTORIES>)
+  endforeach ()
 
-  set_property(SOURCE
-    ${viewer_TEST_SOURCE_FILES}
-    PROPERTY
-    LL_TEST_ADDITIONAL_LIBRARIES 
-    ${test_libs}
-  )
+  function(viewer_unit_test module)
+    cmake_parse_arguments(ARG "" "" "SOURCES" ${ARGN})
+    ll_add_gtest(newview_${module}
+      TYPE UNIT
+      MODULE newview
+      SOURCES
+        gtests/unit/${module}_test.cpp
+        ${module}.cpp
+        ${ARG_SOURCES}
+      LIBRARIES ${viewer_unit_test_LIBRARIES}
+      INCLUDE_DIRS ${viewer_unit_test_INCLUDE_DIRS}
+      )
+  endfunction ()
 
-  set_source_files_properties(
-    llworldmap.cpp
-    llworldmipmap.cpp
-    PROPERTIES
-    LL_TEST_ADDITIONAL_SOURCE_FILES
-    tests/llviewertexture_stub.cpp
-  )
-
-  set_source_files_properties(
-    lllogininstance.cpp
-    PROPERTIES
-    LL_TEST_ADDITIONAL_SOURCE_FILES
-    llversioninfo.cpp
-  )
-
-  LL_ADD_PROJECT_UNIT_TESTS(${VIEWER_BINARY_NAME} "${viewer_TEST_SOURCE_FILES}")
+  viewer_unit_test(llagentaccess)
+  viewer_unit_test(llchatservicehistorycore)
+  viewer_unit_test(llconversationlog)
+  viewer_unit_test(lldateutil)
+  # lllogininstance uses the real llversioninfo.cpp.
+  viewer_unit_test(lllogininstance SOURCES llversioninfo.cpp)
+  viewer_unit_test(llremoteparcelrequest)
+  viewer_unit_test(llviewerhelputil)
+  viewer_unit_test(llversioninfo)
+  viewer_unit_test(llworldmap    SOURCES gtests/stubs/llviewertexture_stub.cpp)
+  viewer_unit_test(llworldmipmap SOURCES gtests/stubs/llviewertexture_stub.cpp)
+  # (llmediadataclient and llvocache have tut tests in tests/ that are not
+  # built.)
 
   #set(TEST_DEBUG on)
   LL_ADD_INTEGRATION_TEST(cppfeatures
     ""
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   LL_ADD_INTEGRATION_TEST(llsechandler_basic
     llsechandler_basic.cpp
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   LL_ADD_INTEGRATION_TEST(llsecapi
     llsecapi.cpp
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   set(llslurl_test_sources
@@ -2495,7 +2524,7 @@ if (LL_TESTS)
 
   LL_ADD_INTEGRATION_TEST(llslurl
     "${llslurl_test_sources}"
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   set(llviewercontrollistener_test_sources
@@ -2508,20 +2537,20 @@ if (LL_TESTS)
 
   LL_ADD_INTEGRATION_TEST(llviewercontrollistener
     "${llviewercontrollistener_test_sources}"
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   LL_ADD_INTEGRATION_TEST(llviewernetwork
     llviewernetwork.cpp
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
   LL_ADD_INTEGRATION_TEST(llviewerassetstats
     llviewerassetstats.cpp
-    "${test_libs}"
+    "${viewer_unit_test_LIBRARIES}"
   )
 
-  LL_ADD_INTEGRATION_TEST(llhttpretrypolicy "llhttpretrypolicy.cpp" "${test_libs}")
+  LL_ADD_INTEGRATION_TEST(llhttpretrypolicy "llhttpretrypolicy.cpp" "${viewer_unit_test_LIBRARIES}")
 
   set(lltextureinfo_test_sources
     lltextureinfo.cpp
@@ -2530,8 +2559,146 @@ if (LL_TESTS)
     ../llxml/llxmlparser.cpp
     ../llcommon/commoncontrol.cpp
   )
-  LL_ADD_INTEGRATION_TEST(lltextureinfo "${lltextureinfo_test_sources}" "${test_libs}")
-  #LL_ADD_INTEGRATION_TEST(lltextureinfodetails "" "${test_libs}") test cases currently empty
+  LL_ADD_INTEGRATION_TEST(lltextureinfo "${lltextureinfo_test_sources}" "${viewer_unit_test_LIBRARIES}")
+  #LL_ADD_INTEGRATION_TEST(lltextureinfodetails "" "${viewer_unit_test_LIBRARIES}") test cases currently empty
+
+  # GoogleTest suites for llvoicewebrtc.cpp.  The file is compiled as is,
+  # against stubs for the rest of the viewer (gtests/llvoicewebrtc_stubs.cpp)
+  # driven by a scriptable test world (gtests/llvoicewebrtc_test_world.h).
+  include(LLAddGTest)
+  set(llvoicewebrtc_gtest_COMMON_SOURCES
+    llvoicewebrtc.cpp
+    gtests/llvoicewebrtc_stubs.cpp
+    gtests/llvoicewebrtc_test_world.h
+    gtests/llvoicewebrtc_test_world_internal.h
+    gtests/llvoicewebrtc_test_support.h
+    gtests/llvoicewebrtc_test_world.cpp
+    )
+  # llmessage is deliberately not linked: the stubs stand in for the HTTP
+  # coroutine adapter and the avatar name cache, so the tests script the
+  # simulator's responses.
+  set(llvoicewebrtc_gtest_LIBRARIES
+    llinventory
+    llcorehttp
+    llxml
+    llmath
+    llcommon
+    )
+  set(llvoicewebrtc_gtest_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/gtests
+    $<TARGET_PROPERTY:llwebrtc,INTERFACE_INCLUDE_DIRECTORIES>
+    )
+  # Headers the viewer pulls in through llvoicewebrtc.h and its includes.
+  foreach (lib llmessage llaudio llcharacter llimage llplugin llprimitive llrender llui
+               llfilesystem llwindow lllogin llappearance)
+    list(APPEND llvoicewebrtc_gtest_INCLUDE_DIRS $<TARGET_PROPERTY:${lib},INTERFACE_INCLUDE_DIRECTORIES>)
+  endforeach ()
+
+  # llwebrtc replaced by a scriptable fake: covers the connection state
+  # machine, provisioning, data channel handling, sessions and shutdown.
+  ll_add_gtest(llvoicewebrtc
+    TYPE INTEGRATION
+    SOURCES
+      ${llvoicewebrtc_gtest_COMMON_SOURCES}
+      gtests/llvoicewebrtc_fake_llwebrtc.h
+      gtests/llvoicewebrtc_fake_llwebrtc.cpp
+      gtests/llvoicewebrtc_test.cpp
+    LIBRARIES ${llvoicewebrtc_gtest_LIBRARIES}
+    INCLUDE_DIRS ${llvoicewebrtc_gtest_INCLUDE_DIRS}
+    )
+  target_precompile_headers(INTEGRATION_TEST_llvoicewebrtc PRIVATE llviewerprecompiledheaders.h)
+
+  # The real llwebrtc, connecting to the voice server stand-in from
+  # llwebrtc's own tests.  Like those, these use fixed ports (hence the
+  # lock), and each test gets its own process since each inits and
+  # terminates llwebrtc.
+  set(llvoicewebrtc_e2e_gtest_LIBRARIES ${llvoicewebrtc_gtest_LIBRARIES} llwebrtc llwebrtc_testpeer)
+  if (WINDOWS)
+    list(APPEND llvoicewebrtc_e2e_gtest_LIBRARIES ws2_32)
+  endif ()
+  set(llwebrtc_gtests_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../llwebrtc/gtests)
+  ll_add_gtest(llvoicewebrtc_e2e
+    TYPE INTEGRATION
+    PER_TEST_PROCESS
+    RESOURCE_LOCK llwebrtc
+    SOURCES
+      ${llvoicewebrtc_gtest_COMMON_SOURCES}
+      ${llwebrtc_gtests_DIR}/llwebrtc_test_support.h
+      ${llwebrtc_gtests_DIR}/llwebrtc_test_support.cpp
+      gtests/llvoicewebrtc_e2e_test.cpp
+    LIBRARIES ${llvoicewebrtc_e2e_gtest_LIBRARIES}
+    INCLUDE_DIRS ${llvoicewebrtc_gtest_INCLUDE_DIRS} ${llwebrtc_gtests_DIR}
+    )
+  target_precompile_headers(INTEGRATION_TEST_llvoicewebrtc_e2e PRIVATE llviewerprecompiledheaders.h)
+  set_source_files_properties(${llwebrtc_gtests_DIR}/llwebrtc_test_support.cpp
+    TARGET_DIRECTORY INTEGRATION_TEST_llvoicewebrtc_e2e
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
+  # GoogleTest suite for llvoicechannel.cpp.  The file is compiled as is,
+  # against stubs for the rest of the viewer (gtests/llvoicechannel_stubs.cpp)
+  # that forward to GoogleMock mocks (gtests/llvoicechannel_mocks.h).
+  # llmessage is deliberately not linked: the stubs stand in for the HTTP
+  # coroutine adapter, so the tests script the ChatSessionRequest replies.
+  set(llvoicechannel_gtest_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/gtests
+    )
+  # Headers the viewer pulls in through llvoicechannel.cpp's includes.
+  foreach (lib llmessage llaudio llcharacter llimage llinventory llplugin llprimitive llrender llui
+               llfilesystem llwindow lllogin llappearance)
+    list(APPEND llvoicechannel_gtest_INCLUDE_DIRS $<TARGET_PROPERTY:${lib},INTERFACE_INCLUDE_DIRECTORIES>)
+  endforeach ()
+  ll_add_gtest(llvoicechannel
+    TYPE INTEGRATION
+    SOURCES
+      llvoicechannel.cpp
+      gtests/llvoicechannel_mocks.h
+      gtests/llvoicechannel_stubs.cpp
+      gtests/llvoicechannel_test.cpp
+    LIBRARIES
+      llcorehttp
+      llxml
+      llmath
+      llcommon
+    INCLUDE_DIRS ${llvoicechannel_gtest_INCLUDE_DIRS}
+    )
+  target_precompile_headers(INTEGRATION_TEST_llvoicechannel PRIVATE llviewerprecompiledheaders.h)
+
+  # GoogleTest suite for llimview.cpp.  The file is compiled as is, against
+  # the real llui and llmessage (LLCallDialog and friends are LLFloaters,
+  # whose base classes are far too big to stub) and stubs for the rest of
+  # the viewer (gtests/llimview_stubs.cpp) that record what it does through
+  # a test world (gtests/llimview_test_world.h).
+  set(llimview_gtest_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/gtests
+    )
+  foreach (lib llmessage llaudio llcharacter llimage llinventory llplugin llprimitive llrender llui
+               llfilesystem llwindow lllogin llappearance)
+    list(APPEND llimview_gtest_INCLUDE_DIRS $<TARGET_PROPERTY:${lib},INTERFACE_INCLUDE_DIRECTORIES>)
+  endforeach ()
+  ll_add_gtest(llimview
+    TYPE INTEGRATION
+    SOURCES
+      llimview.cpp
+      llchatservicehistorycore.cpp
+      gtests/llimview_test_world.h
+      gtests/llimview_stubs.cpp
+      gtests/llimview_test.cpp
+    LIBRARIES
+      llui
+      llmessage
+      llinventory
+      llcorehttp
+      llxml
+      llmath
+      llcommon
+    INCLUDE_DIRS ${llimview_gtest_INCLUDE_DIRS}
+    # The tests run a real LLMessageSystem, built from the message template.
+    DEFINITIONS "LLIMVIEW_TEST_MESSAGE_TEMPLATE=\"${CMAKE_SOURCE_DIR}/../scripts/messages/message_template.msg\""
+    )
+  target_precompile_headers(INTEGRATION_TEST_llimview PRIVATE llviewerprecompiledheaders.h)
 endif (LL_TESTS)
 
 check_message_template(${VIEWER_BINARY_NAME})

@@ -40,6 +40,8 @@ class LLWebRTCProtocolParser;
 #include "llcoros.h"
 #include "llparcel.h"
 #include "llmutelist.h"
+#include "workqueue.h"
+#include "httpcommon.h"
 #include <queue>
 #include "boost/json.hpp"
 
@@ -85,6 +87,8 @@ public:
     // drainConnections() and ~LLVoiceWebRTCConnection().
     static bool isWebRTCTerminated() { return sWebRTCTerminated; }
 
+    LL::WorkQueue::weak_t getVoiceWorkQueue() const { return mVoiceWorkQueue; }
+
     const LLVoiceVersionInfo& getVersion() override;
     void                      updateVersion();
 
@@ -92,8 +96,6 @@ public:
 
     // Returns true if WebRTC has successfully logged in and is not in error state
     bool isVoiceWorking() const override;
-
-    LLSD getP2PChannelInfoTemplate(const LLUUID& id) const override;
 
     void setHidden(bool hidden) override;  // virtual
 
@@ -138,17 +140,6 @@ public:
     void getParticipantList(std::set<LLUUID> &participants) override;
     bool isParticipant(const LLUUID& speaker_id) override;
 
-    // Send a text message to the specified user, initiating the session if necessary.
-    // virtual bool sendTextMessage(const LLUUID& participant_id, const std::string& message) const {return false;};
-
-    // Returns true if calling back the session URI after the session has closed is possible.
-    // Currently this will be false only for PSTN P2P calls.
-    // NOTE: this will return true if the session can't be found.
-    bool isSessionCallBackPossible(const LLUUID &session_id) override;
-
-    // WebRTC doesn't preclude text im
-    bool isSessionTextIMPossible(const LLUUID &session_id) override { return true; }
-
     ////////////////////////////
     /// @name Channel stuff
     //@{
@@ -172,10 +163,6 @@ public:
     bool isCurrentChannel(const LLSD &channelInfo) override;
     bool compareChannels(const LLSD &channelInfo1, const LLSD &channelInfo2) override;
     //@}
-
-    LLVoiceP2POutgoingCallInterface *getOutgoingCallInterface() override { return nullptr; }
-
-    LLVoiceP2PIncomingCallInterfacePtr getIncomingCallInterface(const LLSD &voice_call_info) override { return nullptr; }
 
     /////////////////////////
     /// @name Volume/gain
@@ -290,6 +277,7 @@ public:
         static ptr_t matchSessionByChannelID(const std::string& channel_id);
 
         void shutdownAllConnections();
+        void logConnections() const;
         void revive();
         const std::string getVersion() const;
 
@@ -317,7 +305,6 @@ public:
 
         virtual bool isSpatial() = 0;
         virtual bool isEstate()  = 0;
-        virtual bool isCallbackPossible() = 0;
 
         std::string mHandle;
         std::string mChannelID;
@@ -360,7 +347,6 @@ public:
 
         bool isSpatial() override { return true; }
         bool isEstate() override { return true; }
-        bool isCallbackPossible() override { return false; }
 
       private:
         bool isRegionWebRTCEnabled(const LLUUID& regionID);
@@ -373,7 +359,6 @@ public:
 
         bool isSpatial() override { return true; }
         bool isEstate() override { return false; }
-        bool isCallbackPossible() override { return false; }
     };
 
     class adhocSessionState : public sessionState
@@ -386,9 +371,6 @@ public:
 
         bool isSpatial() override { return false; }
         bool isEstate() override { return false; }
-
-        // only p2p-type adhoc sessions allow callback
-        bool isCallbackPossible() override { return mNotifyOnFirstJoin && mHangupOnLastLeave; }
 
         // don't send spatial data to adhoc sessions.
         void sendData(const std::string &data) override { }
@@ -407,6 +389,7 @@ public:
     static void predSetMuteMic(const LLWebRTCVoiceClient::sessionStatePtr_t &session, bool mute);
     static void predSetSpeakerVolume(const LLWebRTCVoiceClient::sessionStatePtr_t &session, F32 volume);
     static void predShutdownSession(const LLWebRTCVoiceClient::sessionStatePtr_t &session);
+    static void predLogUnclosedConnections(const LLWebRTCVoiceClient::sessionStatePtr_t& session);
     static void predSetUserMute(const LLWebRTCVoiceClient::sessionStatePtr_t &session, const LLUUID& id, bool mute);
     static void predSetUserVolume(const LLWebRTCVoiceClient::sessionStatePtr_t &session, const LLUUID& id, F32 volume);
 
@@ -434,8 +417,6 @@ public:
     // Accessors for data related to nearby speakers
 
     /////////////////////////////
-    sessionStatePtr_t findP2PSession(const LLUUID &agent_id);
-
     sessionStatePtr_t addSession(const std::string &channel_id, sessionState::ptr_t session);
     void deleteSession(const sessionStatePtr_t &session);
 
@@ -451,6 +432,7 @@ public:
     static void predAvatarNameResolution(const LLWebRTCVoiceClient::sessionStatePtr_t &session, LLUUID id, std::string name);
 
     boost::signals2::connection mAvatarNameCacheConnection;
+    boost::signals2::connection mStopMicCaptureOnMuteConnection;
 
 private:
     // init or restart the WebRTC device interface.
@@ -468,7 +450,7 @@ private:
     /// llwebrtc::terminate().  Bounded and best effort.
     void drainConnections();
 
-    LL::WorkQueue::weak_t mMainQueue;
+    LL::WorkQueue::ptr_t mVoiceWorkQueue;
 
     F32 mTuningMicGain;
     int mTuningSpeakerVolume;
@@ -668,7 +650,18 @@ class LLVoiceWebRTCConnection :
     // waits on.
     bool isClosed() const { return mVoiceConnectionState == VOICE_STATE_CLOSED; }
 
-    void OnVoiceConnectionRequestSuccess(const LLSD &body);
+    // A provisioning request made during 'attempt' succeeded, or failed.
+    void OnVoiceConnectionRequestSuccess(const LLSD &body, U32 attempt);
+    void OnVoiceConnectionRequestFailure(const LLCore::HttpStatus &status, U32 attempt);
+
+    // Whether a provisioning result from 'attempt' is too late to use: the
+    // connection is closing or restarting, or has already restarted.
+    bool isStaleProvisioning(U32 attempt) const;
+
+    // Retries after a failed provisioning attempt.  A transient failure is
+    // retried without reporting an error, which would hang up the call,
+    // unless there have already been several in a row.
+    void retryAfterProvisioningFailure(LLVoiceClientStatusObserver::EStatusType status, bool transient);
 
     void resetConnectionStats();
 
@@ -693,7 +686,7 @@ class LLVoiceWebRTCConnection :
     } EVoiceConnectionState;
 
     EVoiceConnectionState mVoiceConnectionState;
-    LL::WorkQueue::weak_t mMainQueue;
+    LL::WorkQueue::weak_t mVoiceMainQueue;
 
     void setVoiceConnectionState(EVoiceConnectionState new_voice_connection_state)
     {
@@ -722,6 +715,19 @@ class LLVoiceWebRTCConnection :
 
     static void breakVoiceConnectionCoro(connectionPtr_t connection);
 
+    // Logs a viewer session out that the connection no longer wants: one the
+    // provisioning answer gave after the connection started closing.
+    static void logoutStaleSessionCoro(connectionPtr_t connection, LLUUID viewer_session);
+
+    // Asks the region to end a viewer session on the server.  Returns once
+    // the request completes, or at once if the region can't be asked.
+    static void postLogout(connectionPtr_t connection, const LLUUID& viewer_session);
+
+    // For requests and callbacks that complete asynchronously: restarts the
+    // connection, unless it is already closing or restarting.  Going back to
+    // SESSION_RETRY from there would run the teardown again.
+    void retryUnlessStopping();
+
     LLVoiceClientStatusObserver::EStatusType mCurrentStatus;
 
     LLUUID mRegionID;
@@ -743,6 +749,11 @@ class LLVoiceWebRTCConnection :
                            // waited since our last attempt to connect.
     F32  mRetryWaitSecs;   // number of seconds to wait before next retry
 
+    // Counts connection attempts (START_SESSION), so a provisioning result
+    // from an earlier attempt can be told from one for this attempt.
+    U32  mProvisioningAttempt;
+    // Transient provisioning failures in a row that weren't reported.
+    S32  mQuietProvisioningFailures;
 
 
     std::vector<llwebrtc::LLWebRTCIceCandidate> mIceCandidates;

@@ -2622,11 +2622,12 @@ void LLPipeline::markOccluder(LLSpatialGroup* group)
             group->setOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION);
 
             if (parent &&
+                parent->getParent() &&
                 !parent->isOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION) &&
                 parent->getElementCount() == 0 &&
                 parent->needsUpdate())
             {
-                sCull->pushOcclusionGroup(group);
+                sCull->pushOcclusionGroup(parent);
                 parent->setOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION);
             }
         }
@@ -4230,6 +4231,20 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
             for( S32 i = 0; i < poolp->getNumPostDeferredPasses(); i++ )
             {
                 LLVertexBuffer::unbind();
+
+                if (sImpostorRender)
+                {
+                    LLRenderTarget* target = LLRenderTarget::getCurrentBoundTarget();
+                    if (target && target->getNumTextures() > 1)
+                    {
+                        // Forward shaders output only color, so draw to the color buffer only.
+                        // Otherwise the impostor's normal and specular buffers get garbage.
+                        // Set per pass because binding other targets resets this.
+                        GLenum buff = GL_COLOR_ATTACHMENT0;
+                        glDrawBuffers(1, &buff);
+                    }
+                }
+
                 poolp->beginPostDeferredPass(i);
                 for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                 {
@@ -5759,6 +5774,12 @@ void LLPipeline::setupHWLights()
         return;
     }
 
+    // This runs several times a frame (deferred, post deferred, lighting and probe passes),
+    // so only the first call of a frame moves the light fades forward
+    static U32 last_fade_frame = 0;
+    const F32 fade_step = last_fade_frame != gFrameCount ? gFrameIntervalSeconds.value() : 0.f;
+    last_fade_frame = gFrameCount;
+
     F32 light_scale = 1.f;
 
     if (gCubeSnapshot)
@@ -5878,12 +5899,12 @@ void LLPipeline::setupHWLights()
                 if (fade >= 0.f)
                 {
                     fade = fade / LIGHT_FADE_TIME;
-                    ((Light*) (&(*iter)))->fade += gFrameIntervalSeconds.value();
+                    ((Light*) (&(*iter)))->fade += fade_step;
                 }
                 else
                 {
                     fade = 1.f + fade / LIGHT_FADE_TIME;
-                    ((Light*) (&(*iter)))->fade -= gFrameIntervalSeconds.value();
+                    ((Light*) (&(*iter)))->fade -= fade_step;
                 }
                 fade = llclamp(fade,0.f,1.f);
                 light_color *= fade;
@@ -7574,13 +7595,6 @@ void LLPipeline::applyFXAA(LLRenderTarget* src, LLRenderTarget* dst)
                 mFXAAMap.bindTexture(0, channel, LLTexUnit::TFO_BILINEAR);
             }
 
-            gGLViewport[0] = gViewerWindow->getWorldViewRectRaw().mLeft;
-            gGLViewport[1] = gViewerWindow->getWorldViewRectRaw().mBottom;
-            gGLViewport[2] = gViewerWindow->getWorldViewRectRaw().getWidth();
-            gGLViewport[3] = gViewerWindow->getWorldViewRectRaw().getHeight();
-
-            glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
-
             F32 scale_x = (F32)width / mFXAAMap.getWidth();
             F32 scale_y = (F32)height / mFXAAMap.getHeight();
             shader->uniform2f(LLShaderMgr::FXAA_TC_SCALE, scale_x, scale_y);
@@ -7869,7 +7883,7 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
 
             if (focus_point.isExactlyZero())
             {
-                if (LLViewerJoystick::getInstance()->getOverrideCamera())
+                if (gAgent.isCameraExternallyDriven())
                 { // focus on point under cursor
                     focus_point.set(gDebugRaycastIntersection.getF32ptr());
                 }
@@ -9915,6 +9929,8 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 {
     if (!sRenderDeferred || RenderShadowDetail <= 0)
     {
+        // No projector shadow maps will be rendered, so drop stale assignment.
+        mShadowSpotLight[0] = mShadowSpotLight[1] = NULL;
         return;
     }
 
@@ -11050,6 +11066,14 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     else
     {
         avatar->mImpostor.clear();
+
+        if (LLPipeline::sRenderDeferred && avatar->mImpostor.getNumTextures() > 2)
+        {
+            // Alpha objects don't write normals. A zero normal lights as black, so default to facing the camera.
+            static const GLfloat default_normal[] = { 0.5f, 0.5f, 0.f, 0.f };
+            glClearBufferfv(GL_COLOR, 2, default_normal);
+        }
+
         renderGeomDeferred(camera);
 
         renderGeomPostDeferred(camera);
